@@ -7,3 +7,11 @@ coverage/
 .env
 .env.*
 !.env.example
+# Local AI agent files & design prototypes
+.agents/
+skills-lock.json
+AGENTS.md
+ARCHITECTURE.md
+design-demos/
+docs/LEAGUE_AKARI_PLAN.md
+docs/M0_VALIDATION.md
