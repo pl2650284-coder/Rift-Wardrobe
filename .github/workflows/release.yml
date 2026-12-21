@@ -61,3 +61,5 @@ jobs:
             - **transitions.dev 动效系统与桌面质感**：新增侧栏与分段控件滑块、抽屉/弹窗非对称进出场、开关回弹、趋势图过渡与持久化 Toast，并禁用全局网页式文字选中。
           releaseDraft: false
           prerelease: false
+          includeUpdaterJson: true
+          updaterJsonPreferNsis: true

@@ -15,6 +15,7 @@
     "apply": "node src/cli.js apply",
     "ui:dev": "vite --host 127.0.0.1 --port 1420",
     "ui:build": "tsc --noEmit && vite build",
+    "tauri": "tauri",
     "desktop:dev": "npm run icons:generate && tauri dev",
     "icons:generate": "tauri icon ui/public/app-mark.svg",
     "desktop:build": "npm run icons:generate && tauri build",
