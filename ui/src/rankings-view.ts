@@ -14,6 +14,7 @@ type Hooks = {
   isNative: boolean; activeMode: () => string; render: () => void; escape: (s: string) => string;
   icon: (name: string, size?: number) => string;
   image: (name: string, color: string, path?: string, url?: string, kind?: string, extraClass?: string) => string;
+  onSort?: () => void;
 };
 function isMode(mode: string): mode is RankingMode { return Object.hasOwn(MODES, mode); }
 function queryKey(query: RankingQuery) { return JSON.stringify(query); }
@@ -103,7 +104,7 @@ export function createRankingsView(h: Hooks) {
       + '<div class="segmented ranking-positions" aria-label="' + (isAram ? '英雄职业' : '分路位置') + '">' + Object.entries(filters).map(([key, name]) => '<button class="segment ' + (activeFilter === key ? 'segment--active' : '') + '" data-ranking-position="' + key + '" aria-pressed="' + (activeFilter === key) + '">' + name + '</button>').join('') + '</div>'
       + '<div class="news-toolbar"><label class="search-box"><input type="search" maxlength="50" placeholder="搜索英雄" aria-label="搜索' + MODES[mode] + '英雄" value="' + e(state.search) + '" data-ranking-search /></label><span class="filter-caption">共 ' + rows.length + (isRift ? ' 条英雄位置记录' : ' 位英雄') + '</span></div>'
       + '<div class="hex-table-wrap"><table class="hex-table ranking-table ranking-table--' + mode + '"><thead><tr><th>' + sortButton(state, '排名', 'rank') + '</th><th>英雄</th>' + (!isAram ? '<th>' + sortButton(state, 'T级', 'tier') + '</th>' : '') + (isRift ? '<th>位置</th>' : '') + '<th>' + sortButton(state, '胜率', 'winRate') + '</th><th>' + sortButton(state, isRift ? '登场率' : '出场率', 'pickRate') + '</th>' + (isRift ? '<th>' + sortButton(state, '禁用率', 'banRate') + '</th><th>反制</th>' : '') + '</tr></thead><tbody>'
-      + rows.map((row, index) => '<tr data-ranking-row="' + e(row.key) + '"><td title="官网原始排名 ' + row.rank + '">' + (index + 1) + (isRift && state.query.lane !== 'all' ? rankChange(row) : '') + '</td><td><span class="hex-asset">' + image(row) + '<span><strong>' + e(row.name) + '</strong><small>' + e(row.title) + '</small></span></span></td>' + (!isAram ? '<td><span class="hex-tier">' + e(row.tier ?? '未提供') + '</span></td>' : '') + (isRift ? '<td>' + e(POSITIONS[row.lane ?? ''] ?? '未提供') + '</td>' : '') + '<td class="stat-strong">' + pct(row.winRate) + '</td><td>' + pct(row.pickRate) + '</td>' + (isRift ? '<td>' + pct(row.banRate) + '</td><td><div class="ranking-counters">' + row.counters.map(hero => '<span title="' + e(hero.name + ' · ' + hero.title) + '">' + image(hero, 'ranking-counter-icon') + '</span>').join('') + '</div></td>' : '') + '</tr>').join('') + '</tbody></table>'
+      + rows.map((row, index) => '<tr data-ranking-row="' + e(row.key) + '" data-flip-key="rank-' + e(row.key) + '"><td title="官网原始排名 ' + row.rank + '">' + (index + 1) + (isRift && state.query.lane !== 'all' ? rankChange(row) : '') + '</td><td><span class="hex-asset">' + image(row) + '<span><strong>' + e(row.name) + '</strong><small>' + e(row.title) + '</small></span></span></td>' + (!isAram ? '<td><span class="hex-tier">' + e(row.tier ?? '未提供') + '</span></td>' : '') + (isRift ? '<td>' + e(POSITIONS[row.lane ?? ''] ?? '未提供') + '</td>' : '') + '<td class="stat-strong">' + pct(row.winRate) + '</td><td>' + pct(row.pickRate) + '</td>' + (isRift ? '<td>' + pct(row.banRate) + '</td><td><div class="ranking-counters">' + row.counters.map(hero => '<span title="' + e(hero.name + ' · ' + hero.title) + '">' + image(hero, 'ranking-counter-icon') + '</span>').join('') + '</div></td>' : '') + '</tr>').join('') + '</tbody></table>'
       + (!rows.length ? '<div class="empty-state" role="status"><span>' + e(empty) + '</span>' + (state.error ? '<button class="secondary-button" data-ranking-refresh>重试</button>' : '') + '</div>' : '') + '</div></section>';
   }
   function bind(container: HTMLElement) {
@@ -123,6 +124,7 @@ export function createRankingsView(h: Hooks) {
     }));
     root.querySelectorAll<HTMLElement>('[data-ranking-sort]').forEach(el => el.addEventListener('click', () => {
       const field = el.dataset.rankingSort as Sort['field'];
+      h.onSort?.();
       state.sort = { field, asc: field === state.sort.field ? !state.sort.asc : field === 'tier' || field === 'rank' };
       notify(mode);
     }));

@@ -1,23 +1,23 @@
-import type { ThemeMode } from "./theme";
-
 type ShellOptions = {
   route: "profile" | "assistant" | "news" | "automation" | "toolkit" | "settings";
   content: string;
   windowActions: string;
-  connection: string;
   connected: boolean;
-  themeMode: ThemeMode;
+  playerSearchQuery: string;
+  playerSearching: boolean;
+  escape: (value: string) => string;
   icon: (name: string, size?: number) => string;
 };
 
-/** Minimal desktop shell: 60px icon rail (Home / Rankings / Automation / Toolkit / Settings) + calm 48px titlebar. */
+/** Minimal desktop shell: 60px icon rail + clean 48px titlebar with global player search. */
 export function renderShell({
   route,
   content,
   windowActions,
-  connection,
   connected,
-  themeMode,
+  playerSearchQuery,
+  playerSearching,
+  escape,
   icon,
 }: ShellOptions): string {
   const routes = [
@@ -36,8 +36,6 @@ export function renderShell({
     settings: "设置",
   };
   const pageTitle = pageTitles[route];
-  const themeLabel = themeMode === "system" ? "自动" : themeMode === "dark" ? "深色" : "浅色";
-  const themeGlyph = themeMode === "system" ? "monitor" : themeMode === "dark" ? "moon" : "sun";
 
   return `<div class="shell shell--${route}">
     <aside class="sidebar" aria-label="主导航">
@@ -66,13 +64,12 @@ export function renderShell({
         <strong>${pageTitle}</strong>
       </div>
       <div class="titlebar-right">
-        <div class="titlebar-status">${connection}</div>
-        <button class="titlebar-pill" data-action="open-companion" title="打开独立选人小窗">
-          ${icon("external-link", 13)}<span>选人小窗</span>
-        </button>
-        <button class="titlebar-pill" data-action="cycle-theme" title="切换主题（自动 / 深色 / 浅色）">
-          ${icon(themeGlyph, 13)}<span>${themeLabel}</span>
-        </button>
+        <form class="titlebar-search" data-player-search-form>
+          <label class="search-box titlebar-search-box">
+            ${icon(playerSearching ? "loader-circle" : "search", 14)}
+            <input type="search" maxlength="48" value="${escape(playerSearchQuery)}" placeholder="查玩家 名字#编号（回车）" aria-label="查询玩家战绩" data-player-search ${playerSearching ? "disabled" : ""} />
+          </label>
+        </form>
         ${windowActions}
       </div>
     </header>

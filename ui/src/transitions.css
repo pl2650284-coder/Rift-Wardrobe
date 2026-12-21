@@ -1,0 +1,880 @@
+/* ==========================================================================
+   transitions.dev Motion System (transitions-dev + transitions-ds + polish)
+   Primitive scale, semantic --motion-* tokens, and component state recipes.
+   ========================================================================== */
+
+:root {
+  /* ── Primitive scale (transitions-dev _root.css / transitions-ds _tokens.css) ── */
+  --duration-stagger: 40ms;
+  --duration-micro: 80ms;
+  --duration-quick: 150ms;
+  --duration-fast: 250ms;
+  --duration-medium: 350ms;
+  --duration-slow: 400ms;
+  --duration-very-slow: 500ms;
+
+  /* Easings */
+  --ease-smooth-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in-out: ease-in-out;
+  --ease-out: ease-out;
+  --ease-linear: linear;
+  --ease-bounce: cubic-bezier(0.34, 1.36, 0.64, 1);
+  --ease-bounce-strong: cubic-bezier(0.34, 3.85, 0.64, 1);
+
+  /* Distances */
+  --distance-micro: 4px;
+  --distance-small: 6px;
+  --distance-base: 8px;
+  --distance-medium: 12px;
+  --distance-large: 30px;
+
+  /* Scales */
+  --scale-large: 0.96;
+  --scale-medium: 0.97;
+  --scale-small: 0.98;
+  --scale-tiny: 0.99;
+
+  /* Blur */
+  --blur-small: 2px;
+  --blur-medium: 3px;
+  --blur-large: 8px;
+
+  /* ── Semantic motion tokens (--motion-*) ── */
+  --motion-hover-in: 120ms;
+  --motion-hover-out: 200ms;
+  --motion-press: var(--duration-micro);
+  --motion-release: var(--duration-quick);
+  --motion-press-scale: 0.97;
+  --motion-press-scale-icon: 0.95;
+
+  --motion-overlay-enter: var(--duration-fast);
+  --motion-overlay-exit: var(--duration-quick);
+  --motion-sheet-enter: var(--duration-slow);
+  --motion-sheet-exit: var(--duration-fast);
+  --motion-toast-enter: var(--duration-medium);
+  --motion-toast-exit: var(--duration-fast);
+
+  --motion-swap: var(--duration-quick);
+  --motion-swap-icon: var(--duration-fast);
+  --motion-slide: var(--duration-fast);
+  --motion-collapse: var(--duration-fast);
+
+  --motion-list-enter: var(--duration-fast);
+  --motion-list-exit: var(--duration-quick);
+  --motion-list-collapse: 200ms;
+  --motion-stagger: var(--duration-stagger);
+
+  --motion-indicator-in: var(--duration-quick);
+  --motion-indicator-out: 100ms;
+  --motion-feedback-delay: 300ms;
+  --motion-feedback-min: 500ms;
+
+  --motion-ease: var(--ease-smooth-out);
+  --motion-ease-exit: var(--motion-ease);
+  --motion-ease-swap: ease-in-out;
+  --motion-ease-pop: var(--ease-bounce);
+  --motion-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --motion-distance-enter: var(--distance-micro);
+  --motion-blur-swap: var(--blur-small);
+
+  /* ── Recipe variables ── */
+  --press-hover-in: var(--motion-hover-in);
+  --press-hover-out: var(--motion-hover-out);
+  --press-dur: var(--motion-press);
+  --press-release: var(--motion-release);
+  --press-scale: var(--motion-press-scale);
+  --press-icon-scale: var(--motion-press-scale-icon);
+  --press-ease: var(--motion-ease);
+
+  --focus-ring-width: 1.5px;
+  --focus-ring-offset: -1.5px;
+
+  --toggle-dur: 350ms;
+  --toggle-off-dur: 220ms;
+  --toggle-travel: 16px;
+  --toggle-ov1: 2px;
+  --toggle-ov2: 0.6px;
+  --toggle-ease: cubic-bezier(0.34, 1.45, 0.64, 1);
+
+  --tabs-dur: var(--motion-slide);
+  --tabs-ease: var(--motion-ease);
+
+  --tt-in-dur: var(--duration-quick);
+  --tt-out-dur: 50ms;
+  --tt-scale: var(--scale-small);
+  --tt-delay: var(--duration-micro);
+  --tt-in-ease: var(--ease-out);
+  --tt-out-ease: var(--ease-out);
+
+  --modal-open-dur: var(--motion-overlay-enter);
+  --modal-close-dur: var(--motion-overlay-exit);
+  --modal-scale: var(--scale-large);
+  --modal-scale-close: var(--scale-large);
+  --modal-ease: var(--motion-ease);
+
+  --sheet-open-dur: var(--motion-sheet-enter);
+  --sheet-close-dur: var(--motion-sheet-exit);
+  --sheet-open-ease: var(--motion-ease);
+  --sheet-close-ease: var(--motion-ease-exit);
+
+  --toast-open: var(--motion-toast-enter);
+  --toast-close: var(--motion-toast-exit);
+  --toast-distance: 16px;
+  --toast-blur: var(--blur-small);
+  --toast-scale: var(--scale-medium);
+  --toast-ease: var(--motion-ease);
+
+  --page-slide-dur: 280ms;
+  --page-slide-distance: var(--distance-medium);
+  --page-blur: var(--blur-medium);
+  --page-ease: var(--motion-ease);
+
+  --progress-dur: var(--duration-slow);
+  --progress-ease: var(--motion-ease);
+  --spinner-cycle: 700ms;
+  --spinner-in-dur: var(--motion-indicator-in);
+
+  --like-pop: 350ms;
+  --like-pop-ease: cubic-bezier(0.34, 1.96, 0.64, 1);
+
+  --tsort-dur: 300ms;
+  --tsort-arrow: 200ms;
+  --tsort-ease: var(--motion-ease);
+}
+
+/* ==========================================================================
+   1. Focus Ring — keyboard-only, 0ms instant (Rule 5 & Rule 14)
+   ========================================================================== */
+:is(button, select, input, a, .skin-grid, [tabindex="0"]):focus-visible {
+  outline: var(--focus-ring-width) solid var(--accent-strong);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.search-box,
+.mp-search-box,
+.player-note-input,
+.auto-accept-delay,
+.companion-delay,
+.ranking-select select {
+  transition: background-color var(--press-hover-out) ease;
+}
+
+.titlebar-search-box {
+  transition:
+    width var(--duration-fast) var(--motion-ease),
+    background-color var(--press-hover-out) ease;
+}
+
+/* ==========================================================================
+   2. Button Press & Hover — fast hover-in (120ms), soft hover-out (200ms),
+      tactile press dip (80ms in, 150ms release)
+   ========================================================================== */
+:is(
+  .primary-button,
+  .secondary-button,
+  .text-button,
+  .titlebar-pill,
+  .theme-chip,
+  .mp-tab,
+  .as-pos-btn,
+  .player-preset-btn,
+  .comp-cd-btn,
+  .comp-bench-btn,
+  .comp-og-preset,
+  .companion-pause-btn,
+  .custom-color-picker,
+  .hex-priority
+) {
+  transition:
+    scale var(--press-release) var(--press-ease),
+    background-color var(--press-hover-out) ease,
+    border-color var(--press-hover-out) ease,
+    color var(--press-hover-out) ease,
+    opacity var(--press-hover-out) ease;
+}
+
+:is(
+  .icon-button,
+  .sidebar .nav-item,
+  .rail-brand,
+  .window-button,
+  .companion-icon-btn,
+  .wardrobe-favorite,
+  .favorite-button,
+  .comp-fav-btn,
+  .mp-tab-close,
+  .as-chip-del
+) {
+  transition:
+    scale var(--press-release) var(--press-ease),
+    background-color var(--press-hover-out) ease,
+    border-color var(--press-hover-out) ease,
+    color var(--press-hover-out) ease,
+    opacity var(--press-hover-out) ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :is(
+    .primary-button,
+    .secondary-button,
+    .text-button,
+    .titlebar-pill,
+    .theme-chip,
+    .mp-tab,
+    .as-pos-btn,
+    .player-preset-btn,
+    .comp-cd-btn,
+    .comp-bench-btn,
+    .comp-og-preset,
+    .companion-pause-btn,
+    .custom-color-picker,
+    .hex-priority,
+    .icon-button,
+    .sidebar .nav-item,
+    .rail-brand,
+    .window-button,
+    .companion-icon-btn,
+    .wardrobe-favorite,
+    .favorite-button,
+    .comp-fav-btn,
+    .mp-tab-close,
+    .as-chip-del
+  ):not(:disabled):hover {
+    transition-duration:
+      var(--press-release),
+      var(--press-hover-in),
+      var(--press-hover-in),
+      var(--press-hover-in),
+      var(--press-hover-in);
+  }
+}
+
+:is(
+  .primary-button,
+  .secondary-button,
+  .titlebar-pill,
+  .theme-chip,
+  .as-pos-btn,
+  .player-preset-btn,
+  .comp-cd-btn,
+  .comp-bench-btn,
+  .comp-og-preset,
+  .companion-pause-btn,
+  .custom-color-picker,
+  .hex-priority
+):not(:disabled):active {
+  scale: var(--press-scale);
+  transition-duration:
+    var(--press-dur),
+    var(--press-hover-in),
+    var(--press-hover-in),
+    var(--press-hover-in),
+    var(--press-hover-in);
+}
+
+:is(
+  .icon-button,
+  .sidebar .nav-item,
+  .rail-brand,
+  .companion-icon-btn,
+  .wardrobe-favorite,
+  .favorite-button,
+  .comp-fav-btn,
+  .mp-tab-close,
+  .as-chip-del
+):not(:disabled):active {
+  scale: var(--press-icon-scale);
+  transition-duration:
+    var(--press-dur),
+    var(--press-hover-in),
+    var(--press-hover-in),
+    var(--press-hover-in),
+    var(--press-hover-in);
+}
+
+button:disabled {
+  scale: none !important;
+  transition: none;
+}
+
+/* ==========================================================================
+   3. Dense Lists & Interactive Cards — crisp hover feedback
+   ========================================================================== */
+:is(
+  .mp-match-row,
+  .preference-row,
+  .encountered-row,
+  .tk-friend-row,
+  .hex-table tbody tr,
+  .mp-ct-row,
+  .dl-plan-row,
+  .comp-rune-row,
+  .comp-equip-row,
+  .comp-og-card
+) {
+  transition:
+    background-color var(--press-hover-out) ease,
+    border-color var(--press-hover-out) ease;
+}
+
+.mp-match-row .mp-res-bar {
+  transition: transform var(--press-hover-out) var(--motion-ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :is(
+    .mp-match-row,
+    .preference-row,
+    .encountered-row,
+    .tk-friend-row,
+    .hex-table tbody tr,
+    .mp-ct-row,
+    .dl-plan-row
+  ):hover {
+    transition-duration: var(--press-hover-in), var(--press-hover-in);
+  }
+  .mp-match-row:hover .mp-res-bar {
+    transform: scaleY(1.16);
+    transition-duration: var(--press-hover-in);
+  }
+  .hex-table tbody tr:hover,
+  .mp-ct-row:hover {
+    background-color: var(--surface-raised);
+  }
+}
+
+:is(.skin-card, .comp-skin-item, .comp-bench-slot) {
+  transition:
+    transform var(--press-hover-out) var(--motion-ease),
+    border-color var(--press-hover-out) var(--motion-ease),
+    background-color var(--press-hover-out) var(--motion-ease),
+    opacity var(--press-hover-out) ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :is(.skin-card, .comp-skin-item, .comp-bench-slot):not(:disabled):not(.is-empty):not(.is-locked):hover {
+    transform: translateY(-2px);
+    transition-duration: var(--press-hover-in), var(--press-hover-in), var(--press-hover-in), var(--press-hover-in);
+  }
+}
+
+/* ==========================================================================
+   4. Sidebar Rail Sliding Indicator & Delayed Tooltip
+   ========================================================================== */
+.sidebar nav.sidebar-section {
+  position: relative;
+}
+
+.sidebar nav.sidebar-section.t-rail-ready {
+  position: relative;
+  isolation: isolate;
+}
+
+.sidebar nav.sidebar-section.t-rail-ready > .nav-item {
+  position: relative;
+  z-index: 1;
+}
+
+.sidebar nav.sidebar-section.t-rail-ready > .nav-item--active {
+  background: transparent !important;
+}
+
+.t-rail-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  pointer-events: none;
+  will-change: transform, width, height;
+  transition:
+    transform var(--tabs-dur) var(--tabs-ease),
+    width var(--tabs-dur) var(--tabs-ease),
+    height var(--tabs-dur) var(--tabs-ease);
+}
+
+.sidebar .nav-item .nav-tooltip {
+  transform: none;
+  translate: -4px 0;
+  scale: var(--tt-scale);
+  transform-origin: left center;
+  opacity: 0;
+  transition:
+    opacity var(--tt-out-dur) var(--tt-out-ease),
+    scale var(--tt-out-dur) var(--tt-out-ease),
+    translate var(--tt-out-dur) var(--tt-out-ease);
+  will-change: opacity, scale, translate;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sidebar .nav-item:hover .nav-tooltip {
+    opacity: 1;
+    scale: 1;
+    translate: 0 0;
+    transition:
+      opacity var(--tt-in-dur) var(--tt-in-ease) var(--tt-delay),
+      scale var(--tt-in-dur) var(--tt-in-ease) var(--tt-delay),
+      translate var(--tt-in-dur) var(--tt-in-ease) var(--tt-delay);
+  }
+}
+
+.sidebar .nav-item:focus-visible .nav-tooltip {
+  opacity: 1;
+  scale: 1;
+  translate: 0 0;
+  transition:
+    opacity var(--tt-in-dur) var(--tt-in-ease) var(--tt-delay),
+    scale var(--tt-in-dur) var(--tt-in-ease) var(--tt-delay),
+    translate var(--tt-in-dur) var(--tt-in-ease) var(--tt-delay);
+}
+
+/* ==========================================================================
+   5. Sliding Tabs Pill & Active Underline Indicator
+      (transitions-ds recipes/navigation/tabs.md)
+   ========================================================================== */
+.mp-seg,
+.segmented,
+.theme-choice,
+.news-mode-tabs,
+.comp-filters,
+.as-pos-tabs,
+.companion-tabs,
+.news-tabs,
+.hex-detail-tabs {
+  position: relative;
+}
+
+.t-tabs-ready {
+  position: relative;
+  isolation: isolate;
+}
+
+.t-tabs-ready > button {
+  position: relative;
+  z-index: 1;
+  transition: color var(--tabs-dur) var(--tabs-ease);
+}
+
+.t-tabs-ready > button.is-active,
+.t-tabs-ready > button.segment--active,
+.t-tabs-ready > button.theme-option--active,
+.t-tabs-ready > button.news-mode-tab--active {
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+.t-tabs-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  pointer-events: none;
+  will-change: transform, width, height;
+  transition:
+    transform var(--tabs-dur) var(--tabs-ease),
+    width var(--tabs-dur) var(--tabs-ease),
+    height var(--tabs-dur) var(--tabs-ease);
+}
+
+.t-tabs-ready--bar {
+  position: relative;
+}
+
+.t-tabs-ready--bar > button {
+  position: relative;
+  border-bottom-color: transparent !important;
+  transition:
+    color var(--tabs-dur) var(--tabs-ease),
+    background-color var(--press-hover-out) ease;
+}
+
+.t-tabs-bar-indicator {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  height: 2px;
+  background: var(--accent);
+  border-radius: 2px 2px 0 0;
+  pointer-events: none;
+  z-index: 2;
+  will-change: transform, width;
+  transition:
+    transform var(--tabs-dur) var(--tabs-ease),
+    width var(--tabs-dur) var(--tabs-ease);
+}
+
+/* ==========================================================================
+   6. Toggle Switch — overshoot on ON (350ms), flat & faster on OFF (220ms)
+      (transitions-ds recipes/inputs/switch.md, Rule 6)
+   ========================================================================== */
+.switch-track {
+  transition:
+    background-color var(--motion-hover-in) var(--motion-ease),
+    border-color var(--motion-hover-in) var(--motion-ease);
+}
+
+.switch-track::after {
+  transform: none;
+  translate: 0 0;
+  will-change: translate;
+  transition: background-color var(--motion-hover-in) var(--motion-ease);
+}
+
+.switch-input:checked + .switch-track::after {
+  transform: none;
+  translate: var(--toggle-travel) 0;
+}
+
+.switch-input:checked + .switch-track.t-toggle-init::after {
+  animation: t-toggle-on var(--toggle-dur) var(--toggle-ease) var(--t-anim-offset, 0ms) both;
+}
+
+.switch-input:not(:checked) + .switch-track.t-toggle-init::after {
+  animation: t-toggle-off var(--toggle-off-dur) var(--motion-ease) var(--t-anim-offset, 0ms) both;
+}
+
+@keyframes t-toggle-on {
+  0%   { translate: 0 0; }
+  55%  { translate: calc(var(--toggle-travel) + var(--toggle-ov1)) 0; }
+  80%  { translate: calc(var(--toggle-travel) - var(--toggle-ov2)) 0; }
+  100% { translate: var(--toggle-travel) 0; }
+}
+
+@keyframes t-toggle-off {
+  0%   { translate: var(--toggle-travel) 0; }
+  100% { translate: 0 0; }
+}
+
+/* ==========================================================================
+   7. Modal Dialog & Side Sheet/Drawer — Asymmetric Enter & Exit
+      Supports --t-anim-offset so async data loads NEVER cut animations short
+   ========================================================================== */
+.modal-backdrop.t-overlay-enter,
+.detail-backdrop.hex-backdrop.t-overlay-enter {
+  animation: t-backdrop-in var(--modal-open-dur) var(--modal-ease) var(--t-anim-offset, 0ms) both;
+}
+
+.modal-backdrop.t-overlay-enter > .settings-dialog,
+.detail-backdrop.hex-backdrop.t-overlay-enter > .hex-detail {
+  transform-origin: center;
+  will-change: transform, opacity;
+  animation: t-modal-in var(--modal-open-dur) var(--modal-ease) var(--t-anim-offset, 0ms) both;
+}
+
+.modal-backdrop.t-overlay-exit,
+.detail-backdrop.hex-backdrop.t-overlay-exit {
+  pointer-events: none;
+  animation: t-backdrop-out var(--modal-close-dur) var(--motion-ease-exit) both;
+}
+
+.modal-backdrop.t-overlay-exit > .settings-dialog,
+.detail-backdrop.hex-backdrop.t-overlay-exit > .hex-detail {
+  transform-origin: center;
+  will-change: transform, opacity;
+  animation: t-modal-out var(--modal-close-dur) var(--motion-ease-exit) both;
+}
+
+@keyframes t-backdrop-in {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+@keyframes t-backdrop-out {
+  from { opacity: 1; }
+  to   { opacity: 0; }
+}
+@keyframes t-modal-in {
+  from { opacity: 0; transform: scale(var(--modal-scale)) translateY(6px); }
+  to   { opacity: 1; transform: scale(1) translateY(0); }
+}
+@keyframes t-modal-out {
+  from { opacity: 1; transform: scale(1); }
+  to   { opacity: 0; transform: scale(var(--modal-scale-close)); }
+}
+
+/* Right-side drawer / sheet (400ms in, 250ms out) */
+.detail-backdrop:not(.hex-backdrop).t-sheet-enter {
+  animation: t-backdrop-in var(--sheet-open-dur) var(--sheet-open-ease) var(--t-anim-offset, 0ms) both;
+}
+
+.detail-backdrop:not(.hex-backdrop).t-sheet-enter > .detail-drawer {
+  will-change: translate, opacity;
+  animation: t-sheet-in var(--sheet-open-dur) var(--sheet-open-ease) var(--t-anim-offset, 0ms) both;
+}
+
+.detail-backdrop:not(.hex-backdrop).t-sheet-exit {
+  pointer-events: none;
+  animation: t-backdrop-out var(--sheet-close-dur) var(--sheet-close-ease) both;
+}
+
+.detail-backdrop:not(.hex-backdrop).t-sheet-exit > .detail-drawer {
+  will-change: translate, opacity;
+  animation: t-sheet-out var(--sheet-close-dur) var(--sheet-close-ease) both;
+}
+
+@keyframes t-sheet-in {
+  from { translate: 100% 0; }
+  to   { translate: 0 0; }
+}
+@keyframes t-sheet-out {
+  from { translate: 0 0; }
+  to   { translate: 100% 0; }
+}
+
+/* ==========================================================================
+   8. Persistent Toast Open / Close — rise + scale + cross-blur
+      (350ms in, 250ms out, mounted outside app.innerHTML)
+   ========================================================================== */
+.toast {
+  opacity: 0;
+  transform: translate(-50%, var(--toast-distance)) scale(var(--toast-scale));
+  filter: blur(var(--toast-blur));
+  will-change: transform, opacity, filter;
+  transition:
+    opacity var(--toast-close) var(--toast-ease),
+    transform var(--toast-close) var(--toast-ease),
+    filter var(--toast-close) var(--toast-ease);
+}
+
+.toast--visible {
+  opacity: 1;
+  transform: translate(-50%, 0) scale(1);
+  filter: blur(0);
+  transition:
+    opacity var(--toast-open) var(--toast-ease),
+    transform var(--toast-open) var(--toast-ease),
+    filter var(--toast-open) var(--toast-ease);
+}
+
+/* ==========================================================================
+   9. Directional Page / Sub-view Reveal + Staggered Section Entrance
+      Survives async re-renders via --t-anim-offset; never runs on first paint
+   ========================================================================== */
+.t-view-enter {
+  will-change: opacity, transform, filter;
+  animation: t-view-neutral var(--page-slide-dur) var(--page-ease) var(--t-anim-offset, 0ms) both;
+}
+
+.t-view-enter[data-dir="forward"] {
+  animation-name: t-view-forward;
+}
+
+.t-view-enter[data-dir="back"] {
+  animation-name: t-view-back;
+}
+
+/* Rhythmic stagger for child sections on route entry (capped under 240ms) */
+.t-stagger-item {
+  will-change: opacity, transform;
+  animation: t-stagger-rise var(--duration-fast) var(--motion-ease) var(--t-stagger-delay, 0ms) both;
+}
+
+@keyframes t-stagger-rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes t-view-neutral {
+  from {
+    opacity: 0;
+    transform: translateY(var(--page-slide-distance));
+    filter: blur(var(--page-blur));
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+    filter: blur(0);
+  }
+}
+
+@keyframes t-view-forward {
+  from {
+    opacity: 0;
+    transform: translateX(var(--page-slide-distance));
+    filter: blur(var(--page-blur));
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+    filter: blur(0);
+  }
+}
+
+@keyframes t-view-back {
+  from {
+    opacity: 0;
+    transform: translateX(calc(var(--page-slide-distance) * -1));
+    filter: blur(var(--page-blur));
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+    filter: blur(0);
+  }
+}
+
+/* Inline disclosure panels (match inline detail, quick tagbar, wardrobe logs) */
+.mp-match-detail,
+.comp-og-tagbar,
+.wardrobe-logs {
+  animation: t-reveal-down var(--motion-collapse) var(--motion-ease) both;
+}
+
+@keyframes t-reveal-down {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ==========================================================================
+   10. Favorite Heart Pop (transitions-dev 23-like-button.md)
+   ========================================================================== */
+.t-like-pop {
+  animation: t-like-pop-btn var(--like-pop) var(--like-pop-ease) both;
+}
+
+@keyframes t-like-pop-btn {
+  0%   { scale: 1; }
+  30%  { scale: 0.8; }
+  65%  { scale: 1.12; }
+  100% { scale: 1; }
+}
+
+/* ==========================================================================
+   11. Progress Bars, Trend Chart, Spinner & Table Sort FLIP
+   ========================================================================== */
+.mp-day-bar {
+  transition:
+    height var(--progress-dur) var(--progress-ease),
+    background-color var(--press-hover-out) ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .mp-day:hover .mp-day-bar {
+    transition-duration: var(--progress-dur), var(--press-hover-in);
+  }
+}
+
+.mp-fill,
+.md-dmg-fill {
+  transition: width var(--progress-dur) var(--progress-ease);
+}
+
+.loading-spinner {
+  display: inline-grid;
+  place-items: center;
+  animation:
+    t-spinner-spin var(--spinner-cycle) var(--ease-linear) infinite,
+    t-backdrop-in var(--spinner-in-dur) var(--ease-out) both;
+}
+
+@keyframes t-spinner-spin {
+  to { rotate: 360deg; }
+}
+
+.hex-sort {
+  transition: color var(--press-hover-out) ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .hex-sort:hover {
+    transition-duration: var(--press-hover-in);
+  }
+}
+
+.hex-sort > span {
+  display: inline-block;
+  transition:
+    transform var(--tsort-arrow) var(--tsort-ease),
+    opacity var(--duration-quick) ease;
+}
+
+.t-tsort-row.is-moving {
+  position: relative;
+  z-index: 1;
+  transition: translate var(--tsort-dur) var(--tsort-ease);
+  will-change: translate;
+}
+
+/* ==========================================================================
+   12. Reduced Motion & User Motion Preference (#app[data-motion="false"])
+   ========================================================================== */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-press-scale: 1;
+    --motion-press-scale-icon: 1;
+    --motion-distance-enter: 0px;
+    --motion-blur-swap: 0px;
+    --motion-ease-pop: var(--motion-ease);
+  }
+
+  .t-rail-pill,
+  .t-tabs-pill,
+  .t-tabs-bar-indicator,
+  .sidebar .nav-item .nav-tooltip,
+  .toast,
+  .mp-day-bar,
+  .mp-fill,
+  .md-dmg-fill,
+  .t-tsort-row.is-moving {
+    transition: opacity var(--duration-quick) ease !important;
+  }
+
+  .toast {
+    transform: translate(-50%, 0) scale(1);
+    filter: none;
+  }
+
+  .switch-track::after,
+  .t-like-pop,
+  .t-view-enter,
+  .t-stagger-item,
+  .mp-match-detail,
+  .comp-og-tagbar,
+  .wardrobe-logs {
+    animation: none !important;
+  }
+
+  .modal-backdrop.t-overlay-enter > .settings-dialog,
+  .detail-backdrop.hex-backdrop.t-overlay-enter > .hex-detail {
+    animation-name: t-backdrop-in;
+  }
+
+  .modal-backdrop.t-overlay-exit > .settings-dialog,
+  .detail-backdrop.hex-backdrop.t-overlay-exit > .hex-detail {
+    animation-name: t-backdrop-out;
+  }
+
+  .detail-backdrop:not(.hex-backdrop).t-sheet-enter > .detail-drawer {
+    animation-name: t-backdrop-in;
+  }
+
+  .detail-backdrop:not(.hex-backdrop).t-sheet-exit > .detail-drawer {
+    animation-name: t-backdrop-out;
+  }
+}
+
+#app[data-motion="false"] *,
+#app[data-motion="false"] *::before,
+#app[data-motion="false"] *::after,
+.toast[data-motion="false"] {
+  transition: none !important;
+  animation: none !important;
+}
+
+#app[data-motion="false"] .loading-spinner {
+  animation: t-spinner-spin var(--spinner-cycle) var(--ease-linear) infinite !important;
+}

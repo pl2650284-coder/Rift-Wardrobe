@@ -29,6 +29,8 @@ type Hooks = {
   icon: (name: string, size?: number) => string;
   image: (name: string, color: string, path?: string, url?: string, kind?: string, extraClass?: string) => string;
   openCompanionBuild?: (heroId?: number) => void;
+  onSort?: () => void;
+  onCloseOverlay?: (commit: () => void) => void;
 };
 type Tab = "runes" | "skills" | "equipment" | "partners";
 export function createHextechView(h: Hooks) {
@@ -97,7 +99,7 @@ export function createHextechView(h: Hooks) {
   function renderRunes() {
     if (!detail) return "";
     const result = selectHexRunes(detail.runes, quality, runeQuery, sorts.runes, runePage);
-    return '<div class="hex-rune-tools"><div class="segmented">' + Object.entries(HEX_QUALITIES).map(([key, name]) => '<button class="segment ' + (key === quality ? 'segment--active' : '') + '" data-hex-quality="' + key + '" aria-pressed="' + (key === quality) + '">' + name + '</button>').join("") + '</div><label class="search-box"><input type="search" maxlength="50" placeholder="搜索符文" aria-label="搜索英雄海克斯符文" data-hex-rune-search value="' + e(runeQuery) + '" /></label></div><div class="hex-table-wrap"><table class="hex-table"><thead><tr><th>符文名</th><th>' + sortButton("强度", "runes", "strength") + '</th><th>' + sortButton("登场率", "runes", "pickRate") + '</th></tr></thead><tbody>' + result.rows.map(r => '<tr><td><span class="hex-asset" title="' + tooltip(r) + '" tabindex="0">' + image(r, "augment") + '<span><strong>' + e(r.name) + '</strong><small>' + e(HEX_QUALITIES[r.quality] ?? "品质未提供") + '</small></span></span></td><td><span class="hex-grade hex-grade--' + e(r.strength ?? "unknown") + '">' + e(r.strength ?? "—") + '</span></td><td>' + pct(r.pickRate) + '</td></tr>').join("") + '</tbody></table></div>' + (!result.total ? empty("没有符合筛选条件的符文") : '') + '<div class="hex-pagination"><span>共 ' + result.total + ' 个符文 · 每页 10 条</span><div><button class="secondary-button" data-hex-page="' + (result.page - 1) + '" ' + (result.page === 1 ? 'disabled' : '') + '>上一页</button><span>' + result.page + ' / ' + result.pages + '</span><button class="secondary-button" data-hex-page="' + (result.page + 1) + '" ' + (result.page === result.pages ? 'disabled' : '') + '>下一页</button></div></div><p class="hex-note">强度为官方 S / A / B / C 评级；白银、黄金、棱彩表示品质。官网未提供逐英雄、逐符文胜率与样本数。</p>';
+    return '<div class="hex-rune-tools"><div class="segmented">' + Object.entries(HEX_QUALITIES).map(([key, name]) => '<button class="segment ' + (key === quality ? 'segment--active' : '') + '" data-hex-quality="' + key + '" aria-pressed="' + (key === quality) + '">' + name + '</button>').join("") + '</div><label class="search-box"><input type="search" maxlength="50" placeholder="搜索符文" aria-label="搜索英雄海克斯符文" data-hex-rune-search value="' + e(runeQuery) + '" /></label></div><div class="hex-table-wrap"><table class="hex-table"><thead><tr><th>符文名</th><th>' + sortButton("强度", "runes", "strength") + '</th><th>' + sortButton("登场率", "runes", "pickRate") + '</th></tr></thead><tbody>' + result.rows.map(r => '<tr data-flip-key="rune-' + r.id + '"><td><span class="hex-asset" title="' + tooltip(r) + '" tabindex="0">' + image(r, "augment") + '<span><strong>' + e(r.name) + '</strong><small>' + e(HEX_QUALITIES[r.quality] ?? "品质未提供") + '</small></span></span></td><td><span class="hex-grade hex-grade--' + e(r.strength ?? "unknown") + '">' + e(r.strength ?? "—") + '</span></td><td>' + pct(r.pickRate) + '</td></tr>').join("") + '</tbody></table></div>' + (!result.total ? empty("没有符合筛选条件的符文") : '') + '<div class="hex-pagination"><span>共 ' + result.total + ' 个符文 · 每页 10 条</span><div><button class="secondary-button" data-hex-page="' + (result.page - 1) + '" ' + (result.page === 1 ? 'disabled' : '') + '>上一页</button><span>' + result.page + ' / ' + result.pages + '</span><button class="secondary-button" data-hex-page="' + (result.page + 1) + '" ' + (result.page === result.pages ? 'disabled' : '') + '>下一页</button></div></div><p class="hex-note">强度为官方 S / A / B / C 评级；白银、黄金、棱彩表示品质。官网未提供逐英雄、逐符文胜率与样本数。</p>';
   }
   function skillImage(key: string) {
     const spell = detail?.spells.find(s => s.key === key);
@@ -115,7 +117,7 @@ export function createHextechView(h: Hooks) {
   function renderPartners() {
     const hero = detail?.hero ?? selectedHero;
     if (!hero || !detail?.partners.length) return empty();
-    return '<div class="hex-table-wrap"><table class="hex-table hex-partner-table"><thead><tr><th>排名</th><th>英雄组合</th><th>' + sortButton("胜率", "partners", "winRate") + '</th><th>' + sortButton("登场率", "partners", "pickRate") + '</th></tr></thead><tbody>' + sortHexRows(detail.partners, sorts.partners).map((p, i) => '<tr><td>' + (i + 1) + '</td><td><div class="hex-pair"><span class="hex-asset">' + image(hero) + '<span><strong>' + e(hero.name) + '</strong><small>' + e(roleText(hero.roles)) + '</small></span></span><span class="hex-plus">+</span><button class="hex-asset hex-partner-link" data-hex-hero="' + p.hero.id + '" aria-label="查看' + e(p.hero.name) + '海克斯详情">' + image(p.hero) + '<span><strong>' + e(p.hero.name) + '</strong><small>' + e(roleText(p.roles)) + '</small></span></button></div></td><td class="stat-strong">' + pct(p.winRate) + '</td><td>' + pct(p.pickRate) + '</td></tr>').join("") + '</tbody></table></div>';
+    return '<div class="hex-table-wrap"><table class="hex-table hex-partner-table"><thead><tr><th>排名</th><th>英雄组合</th><th>' + sortButton("胜率", "partners", "winRate") + '</th><th>' + sortButton("登场率", "partners", "pickRate") + '</th></tr></thead><tbody>' + sortHexRows(detail.partners, sorts.partners).map((p, i) => '<tr data-flip-key="partner-' + p.hero.id + '"><td>' + (i + 1) + '</td><td><div class="hex-pair"><span class="hex-asset">' + image(hero) + '<span><strong>' + e(hero.name) + '</strong><small>' + e(roleText(hero.roles)) + '</small></span></span><span class="hex-plus">+</span><button class="hex-asset hex-partner-link" data-hex-hero="' + p.hero.id + '" aria-label="查看' + e(p.hero.name) + '海克斯详情">' + image(p.hero) + '<span><strong>' + e(p.hero.name) + '</strong><small>' + e(roleText(p.roles)) + '</small></span></button></div></td><td class="stat-strong">' + pct(p.winRate) + '</td><td>' + pct(p.pickRate) + '</td></tr>').join("") + '</tbody></table></div>';
   }
   function renderDetail() {
     if (!selectedHero) return "";
@@ -130,7 +132,18 @@ export function createHextechView(h: Hooks) {
     const heroes = sortHexRows((ranking?.heroes ?? []).filter(hero => (role === "all" || hero.roles.includes(role)) && (!query.trim() || (hero.name + hero.title).toLocaleLowerCase("zh-CN").includes(query.trim().toLocaleLowerCase("zh-CN")))), rankSort);
     return tabs + '<section class="page-head"><div><h2>英雄榜</h2></div><div><div class="data-freshness">' + (ranking ? date(ranking.statsDate) : '官方数据') + '</div><button class="secondary-button news-refresh" data-hex-refresh ' + (rankingLoading ? 'disabled' : '') + '>' + h.icon("refresh-ccw", 15) + '刷新</button></div></section>' + (rankingLoading ? warnings(['正在读取…']) : '') + (rankingError ? warnings([rankingError]) + '<button class="secondary-button" data-hex-refresh>重试</button>' : '') + warnings(ranking?.warnings ?? []) + '<div class="news-toolbar hex-rank-tools"><label class="search-box"><input type="search" maxlength="50" aria-label="搜索海克斯英雄" placeholder="搜索英雄" data-hex-search value="' + e(query) + '" /></label><div class="segmented">' + Object.entries(HEX_ROLES).map(([key, name]) => '<button class="segment ' + (key === role ? 'segment--active' : '') + '" data-hex-role="' + key + '">' + name + '</button>').join("") + '</div></div><div class="hex-table-wrap hex-ranking"><table class="hex-table"><thead><tr><th>' + sortButton("排名", "rank", "rank") + '</th><th>英雄</th><th>职业</th><th>强度</th><th>' + sortButton("胜率", "rank", "winRate") + '</th><th>' + sortButton("登场率", "rank", "pickRate") + '</th><th></th></tr></thead><tbody>' + heroes.map(hero => '<tr><td>#' + hero.rank + '</td><td><button class="hex-asset hex-hero-link" data-hex-hero="' + hero.id + '">' + image(hero) + '<span><strong>' + e(hero.name) + '</strong><small>' + e(hero.title) + '</small></span></button></td><td>' + e(roleText(hero.roles)) + '</td><td><span class="hex-tier">' + e(hero.tier) + '</span></td><td class="stat-strong">' + pct(hero.winRate) + '</td><td>' + pct(hero.pickRate) + '</td><td><button class="secondary-button" data-hex-hero="' + hero.id + '">详情</button></td></tr>').join("") + '</tbody></table>' + (!heroes.length && !rankingLoading && !rankingError ? empty(ranking ? '没有符合条件的英雄' : '暂无数据') : '') + '</div>' + renderDetail();
   }
-  function closeDetail() { if (!selectedHero) return false; ++detailRequest; selectedHero = null; detail = null; detailLoading = false; detailError = ""; h.render(); return true; }
+  function closeDetail(animated = true) {
+    if (!selectedHero) return false;
+    const commit = () => {
+      ++detailRequest; selectedHero = null; detail = null; detailLoading = false; detailError = ""; h.render();
+    };
+    if (animated && h.onCloseOverlay) {
+      h.onCloseOverlay(commit);
+    } else {
+      commit();
+    }
+    return true;
+  }
   function bind(container: HTMLElement) {
     container.querySelectorAll<HTMLElement>("[data-hex-refresh]").forEach(el => el.addEventListener("click", () => { void loadRanking(true); }));
     container.querySelectorAll<HTMLElement>("[data-hex-detail-refresh]").forEach(el => el.addEventListener("click", () => { if (selectedHero) void loadDetail(selectedHero, true); }));
@@ -157,6 +170,7 @@ export function createHextechView(h: Hooks) {
     container.querySelectorAll<HTMLElement>("[data-hex-priority]").forEach(el => el.addEventListener("click", () => { priorityId = el.dataset.hexPriority!; h.render(); }));
     container.querySelectorAll<HTMLElement>("[data-hex-sort]").forEach(el => el.addEventListener("click", () => {
       const group = el.dataset.hexSort!, field = el.dataset.field!;
+      h.onSort?.();
       const sort = group === "rank" ? rankSort : sorts[group];
       const next = { field, asc: sort.field === field ? !sort.asc : field === 'rank' };
       if (group === "rank") rankSort = next; else sorts[group] = next;

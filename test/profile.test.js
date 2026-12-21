@@ -19,12 +19,12 @@ function evaluate(code, imports, globals = {}) {
   return exports;
 }
 
-const { demoProfile, DEFAULT_PREFERENCES } = evaluate(compile("../ui/src/data/mock.ts"), {});
+const { demoProfile, DEFAULT_PREFERENCES, buildDemoMatchDetail, buildDemoMatchTimeline } = evaluate(compile("../ui/src/data/mock.ts"), {});
 const serviceCode = compile("../ui/src/services/profile.ts");
 function service(invoke = async () => { throw new Error("Unexpected native call"); }) {
   return evaluate(serviceCode, { "../data/mock.ts": { demoProfile }, "@tauri-apps/api/core": { invoke } });
 }
-const { getProfileSummary, summarizeProfile } = service();
+const { getProfileSummary, summarizeProfile, mergeProfileMatches, matchesModeFilter } = service();
 
 const now = new Date(2026, 9, 15, 12).getTime();
 const hours = 60 * 60 * 1000;
@@ -48,7 +48,7 @@ function profile(matches, overrides = {}) {
   };
 }
 
-test("profile summarizes the latest five matches, excludes remakes, and counts local favorites", () => {
+test("profile summarizes all loaded matches, excludes remakes, merges pages, and counts local favorites", () => {
   const result = summarizeProfile(profile([
     match("older", { result: "loss", playedAtMs: now - 48 * hours }),
     match("1"), match("2", { result: "loss" }), match("3"),
@@ -57,17 +57,27 @@ test("profile summarizes the latest five matches, excludes remakes, and counts l
   ]), 7, now);
   assert.equal(result.source, "client");
   assert.equal(result.matchCount, 6);
-  assert.equal(result.recentGames.length, 5);
+  assert.equal(result.recentGames.length, 6);
   assert.equal(result.recentGames[0].championId, 67);
   assert.equal(result.topChampions[0].championId, 67);
-  assert.equal(result.recentWinRate, 75);
-  assert.equal(result.recentWinRateSampleSize, 4);
+  assert.equal(result.recentWinRate, 60);
+  assert.equal(result.recentWinRateSampleSize, 5);
   assert.equal(result.assets.favorites, 7);
   assert.equal(result.recentGames[0].kda, "6 / 2 / 4");
   assert.equal(result.recentGames[0].duration, "28:24");
   assert.equal(result.recentGames[0].playedAt, "1 小时前");
   assert.equal(result.topChampions[0].games, 5);
   assert.equal(result.topChampions[0].winRate, 60);
+
+  const merged = mergeProfileMatches(result, [
+    match("older-2", { result: "win", playedAtMs: now - 72 * hours }),
+    match("1"),
+  ], now);
+  assert.equal(merged.matchCount, 7);
+  assert.equal(merged.recentGames.length, 7);
+  assert.equal(matchesModeFilter({ queueId: 420, mode: "单双排位" }, "ranked"), true);
+  assert.equal(matchesModeFilter({ queueId: 2400, mode: "海克斯大乱斗" }, "hextech"), true);
+  assert.equal(matchesModeFilter({ queueId: 450, mode: "极地大乱斗" }, "aram"), true);
 });
 
 test("empty and unavailable history remain distinct and never invent statistics", () => {
@@ -159,20 +169,25 @@ test("native profile failure is surfaced without falling back to a demo account"
 });
 
 const pageCode = compile("../ui/src/main.ts") + `\nexports.testing = {
-  receiveSnapshot, hydrateProfileData, reconnectClient, refreshProfileIfNeeded, renderSettingsPage,
+  receiveSnapshot, hydrateProfileData, loadMoreProfileMatches, reconnectClient, refreshProfileIfNeeded, renderSettingsPage,
   renderNewsPage, renderAutomationPage, renderToolkitPage, selectNewsMode, runToolkitAction,
-  searchAndOpenPlayer, openMatchDetail, savePlayerTag, deletePlayerTag,
+  searchAndOpenPlayer, openMatchDetail, loadMatchTimeline, savePlayerTag, deletePlayerTag,
   loadCompanionOngoing, sendOngoingToChampSelectChat,
   saveAutoSelectConfig, toggleAutoSelectPause, saveAutoGameflowConfig,
   benchSwapChampion, benchReroll,
   toggleAutoChampConfigEnabled, saveChampSpellsPreset, toggleSpellTimer, refreshLiveTimers,
   runToolkitInvoke, claimAllRewards, toggleSettingsFileReadonly, loadToolkitFriends, confirmDeleteSelectedFriends,
+  toggleDailyLimitEnabled, askConfirmDailyLimitPlan, confirmLockDailyLimitPlan, refreshDailyLimitData,
+  setToolkitSubTab: (tab) => { toolkitSubTab = tab; render(); },
+  setDailyLimitDraft: (date, maxGames) => { dlSelectedDate = date; dlMaxGamesInput = String(maxGames); render(); },
   updateAutoAccept, updateAutoAcceptDelay, receiveAutomation,
-  state: () => ({ snapshot, profileData, profileLoading, profileError, newsMode, newsTab,
+  setMoreDataOpen: (open) => { profileMoreDataOpen = open; render(); },
+  setMatchDetailTab: (tab) => { matchDetailTab = tab; render(); },
+  state: () => ({ snapshot, profileData, profileLoading, profileError, profileMoreDataOpen, newsMode, newsTab,
     autoAccept, autoAcceptDelaySeconds, autoAcceptReady, autoAcceptSaving, assistantLogs, runtimeStatus,
-    activePlayerTab, openPlayerTabs, matchDetailOpen, matchDetail, savedPlayers, ongoingGame,
+    activePlayerTab, openPlayerTabs, matchDetailOpen, matchDetail, matchDetailTab, matchTimeline, savedPlayers, ongoingGame,
     autoSelectConfig, autoSelectPaused, autoGameflowConfig, autoChampConfig, liveTimers, spellCooldowns,
-    tkFriends, tkSelectedFriendIds, tkSettingsFileStatus }),
+    tkFriends, tkSelectedFriendIds, tkSettingsFileStatus, dailyLimitState, dlConfirmPending }),
 };`;
 const disconnected = {
   connection: "disconnected", phase: "Disconnected", active: false, contextId: null,
@@ -218,6 +233,7 @@ function page({ initial = disconnected, read = async () => summarizeProfile(prof
   };
   const hextechModule = evaluate(compile("../ui/src/hextech-view.ts"), { "@tauri-apps/api/core": { invoke: readHextech } });
   const themeModule = evaluate(compile("../ui/src/theme.ts"), {}, { window });
+  const motionModule = evaluate(compile("../ui/src/motion.ts"), {}, { window, document });
   const playerDetailModule = evaluate(compile("../ui/src/views/player-detail-view.ts"), {});
   const companionModule = evaluate(compile("../ui/src/companion.ts"), {
     "@tauri-apps/api/core": { invoke: async (command, args) => command === "get_hextech_detail" ? readHextech(command, args) : invokeHandler(command, args) },
@@ -234,20 +250,27 @@ function page({ initial = disconnected, read = async () => summarizeProfile(prof
       onResized: async () => () => {},
       isMaximized: async () => false,
     }) }, lucide: { createIcons() {} },
-    "./data/mock": { DEFAULT_PREFERENCES },
+    "./data/mock": { DEFAULT_PREFERENCES, buildDemoMatchDetail, buildDemoMatchTimeline },
     "./services/mock": { getChampionStats: async () => [], getAugmentStats: async () => [], getAssistantLogs: async () => [] },
-    "./services/profile": { getProfileSummary: async () => { reads += 1; return read(); } },
+    "./services/profile": {
+      getProfileSummary: async () => { reads += 1; return read(); },
+      getMoreProfileMatches: async (begIndex, endIndex) => invokeHandler("get_profile_matches", { begIndex, endIndex }),
+      mergeProfileMatches,
+      matchesModeFilter,
+    },
     "./hextech-view": hextechModule,
     "./rankings-view": evaluate(compile("../ui/src/rankings-view.ts"), { "@tauri-apps/api/core": { invoke: readRanking } }),
     "./shell": evaluate(compile("../ui/src/shell.ts"), {}),
     "./companion": companionModule,
-    "./views/profile-view": evaluate(compile("../ui/src/views/profile-view.ts"), { "./player-detail-view": playerDetailModule }),
+    "./views/profile-view": evaluate(compile("../ui/src/views/profile-view.ts"), { "./player-detail-view": playerDetailModule, "../services/profile": { matchesModeFilter } }),
     "./views/automation-view": evaluate(compile("../ui/src/views/automation-view.ts"), {}),
     "./views/toolkit-view": evaluate(compile("../ui/src/views/toolkit-view.ts"), {}),
     "./views/settings-view": evaluate(compile("../ui/src/views/settings-view.ts"), { "../theme": themeModule }),
     "./theme": themeModule,
+    "./motion": motionModule,
     "./styles.css": {},
     "./immersive.css": {},
+    "./transitions.css": {},
   }, { window, document, HTMLInputElement: class HTMLInputElement {} });
   return { app, testing: result.testing, nativeCalls, reads: () => reads,
     emit: (snapshot) => snapshotListener({ payload: snapshot }),
@@ -527,12 +550,12 @@ test("main sidebar exposes five top-level routes and renders automation & toolki
   );
 });
 
-test("player search opens multi-tab detail, 10-player match drawer, and persists player tags", async () => {
+test("player search opens multi-tab detail, 3-tab match drawer with timeline, and clean titlebar", async () => {
   const ui = page({
     initial: connected,
     read: async () => summarizeProfile(profile([], { summoner: { ...profile([]).summoner, puuid: "self-puuid" } }), 0, now),
     onInvoke: async (command, args) => {
-      if (command === "list_saved_players") return [];
+      if (command === "get_game_asset_maps") return { items: {}, spells: {}, perks: {}, augments: {} };
       if (command === "search_player") {
         return { puuid: "target-p1", summonerId: 2, gameName: "目标玩家", tagLine: "8888", level: 210, iconPath: null, privacy: "PUBLIC" };
       }
@@ -551,37 +574,60 @@ test("player search opens multi-tab detail, 10-player match drawer, and persists
       }
       if (command === "get_match_detail") {
         return {
-          gameId: args.gameId, mode: "单双排位", queueId: 420, durationSeconds: 1800, playedAtMs: now - hours,
+          gameId: args.gameId, mode: "单双排位", queueId: 420, gameVersion: "14.23", durationSeconds: 1800, playedAtMs: now - hours,
           teams: [{
             teamId: 100, win: true, kills: 12, deaths: 1, assists: 5, totalDamage: 38000, totalGold: 16000,
-            players: [{ puuid: "target-p1", gameName: "目标玩家", tagLine: "8888", teamId: 100, championId: 67, championName: "薇恩", kills: 12, deaths: 1, assists: 5, cs: 240, gold: 16000, damage: 38000, damageTaken: 10000, visionScore: 20, win: true, items: [3153], spell1Id: 4, spell2Id: 7, role: "下路", isSelf: false }],
+            towerKills: 8, dragonKills: 3, baronKills: 1, bans: [157],
+            players: [{ puuid: "target-p1", gameName: "目标玩家", tagLine: "8888", teamId: 100, championId: 67, championName: "薇恩", champLevel: 16, kills: 12, deaths: 1, assists: 5, cs: 240, gold: 16000, damage: 38000, physicalDamage: 28000, magicDamage: 2000, trueDamage: 8000, damageTaken: 10000, visionScore: 20, win: true, items: [3153], trinket: 3363, spell1Id: 4, spell2Id: 7, role: "下路", isSelf: false, mvp: true }],
           }],
         };
       }
-      if (command === "upsert_saved_player") {
-        return { puuid: args.puuid, selfPuuid: args.selfPuuid, tag: args.tag, note: args.note, updatedAtMs: now };
+      if (command === "get_match_timeline") {
+        return {
+          gameId: args.gameId,
+          peakBlueLead: 4200,
+          peakRedLead: -300,
+          frames: [
+            { minute: 0, blueGold: 2500, redGold: 2500, goldDiff: 0, blueKills: 0, redKills: 0 },
+            { minute: 15, blueGold: 28000, redGold: 23800, goldDiff: 4200, blueKills: 12, redKills: 5 },
+          ],
+          events: [{ timestampMs: 180000, minute: 3, kind: "first-blood", teamId: 100, title: "一血爆发", detail: "蓝色方拿下一血" }],
+        };
       }
-      if (command === "delete_saved_player") return null;
       return undefined;
     },
   });
   await settle();
+  // Clean titlebar: global search present, removed clutter pills and saved players
+  assert.match(ui.app.innerHTML, /class="titlebar-search"/);
+  assert.doesNotMatch(ui.app.innerHTML, /data-action="cycle-theme"|data-action="open-saved-players"|class="titlebar-status"/);
+  assert.match(ui.app.innerHTML, /data-action="open-more-data"/);
+
+  ui.testing.setMoreDataOpen(true);
+  assert.match(ui.app.innerHTML, /详细生涯数据/);
+  assert.match(ui.app.innerHTML, /返回主页/);
+  ui.testing.setMoreDataOpen(false);
+
   await ui.testing.searchAndOpenPlayer("目标玩家#8888");
   assert.equal(ui.testing.state().activePlayerTab, "target-p1");
   assert.match(ui.app.innerHTML, /目标玩家/);
   assert.match(ui.app.innerHTML, /钻石 III/);
   assert.match(ui.app.innerHTML, /英雄熟练度/);
-
-  await ui.testing.savePlayerTag("target-p1", "大腿", "走位很稳");
-  assert.equal(ui.testing.state().savedPlayers.length, 1);
-  assert.match(ui.app.innerHTML, /大腿/);
+  assert.doesNotMatch(ui.app.innerHTML, /玩家标记/);
 
   await ui.testing.openMatchDetail(777);
   assert.equal(ui.testing.state().matchDetailOpen, true);
   assert.match(ui.app.innerHTML, /蓝色方 · 胜利/);
+  assert.match(ui.app.innerHTML, /MVP/);
+  assert.match(ui.app.innerHTML, /小龙 3/);
 
-  await ui.testing.deletePlayerTag("target-p1");
-  assert.equal(ui.testing.state().savedPlayers.length, 0);
+  ui.testing.setMatchDetailTab("stats");
+  assert.match(ui.app.innerHTML, /伤害构成/);
+
+  ui.testing.setMatchDetailTab("timeline");
+  await ui.testing.loadMatchTimeline(777);
+  assert.match(ui.app.innerHTML, /关键事件时间轴/);
+  assert.match(ui.app.innerHTML, /一血爆发/);
 });
 
 test("companion ongoing tab renders team analysis, premade group, and sends champ-select chat", async () => {
@@ -801,4 +847,103 @@ test("expanded toolkit executes lobby, persona, rewards, readonly lock, and conf
   await ui.testing.confirmDeleteSelectedFriends();
   assert.equal(ui.testing.state().tkFriends.length, 0);
   assert.ok(ui.nativeCalls.some(({ command }) => command === "toolkit_delete_friends"));
+});
+
+test("toolkit daily limit defaults off, confirms immutability in modal, and locks future & today plans", async () => {
+  let backend = {
+    enabled: false,
+    today: "2026-12-16",
+    todayPlan: null,
+    plans: [],
+    canDisable: true,
+    canExitApp: true,
+    guardActive: false,
+    playedToday: 1,
+    inActiveGame: false,
+    limitReached: false,
+    exceeded: false,
+    dataSynced: true,
+    summonerName: "测试召唤师",
+    lastSyncMs: now,
+    lastKillMs: null,
+    revision: 1,
+    logs: [],
+  };
+  const ui = page({
+    initial: connected,
+    hash: "#toolkit",
+    onInvoke: async (command, args) => {
+      if (command === "get_daily_limit_state") return structuredClone(backend);
+      if (command === "set_daily_limit_enabled") {
+        if (!args.enabled && !backend.canDisable) throw new Error("存在已锁定的限局计划，不可关闭");
+        backend = { ...backend, enabled: args.enabled, revision: backend.revision + 1 };
+        return structuredClone(backend);
+      }
+      if (command === "set_daily_limit_plan") {
+        if (backend.plans.some((p) => p.date === args.date)) throw new Error("已锁定不可修改");
+        const plan = { date: args.date, maxGames: args.maxGames, lockedAtMs: now };
+        const plans = [...backend.plans, plan].sort((a, b) => a.date.localeCompare(b.date));
+        const todayPlan = plans.find((p) => p.date === backend.today) ?? null;
+        backend = {
+          ...backend,
+          plans,
+          todayPlan,
+          canDisable: false,
+          canExitApp: todayPlan === null,
+          guardActive: true,
+          limitReached: todayPlan !== null && backend.playedToday >= todayPlan.maxGames,
+          revision: backend.revision + 1,
+        };
+        return structuredClone(backend);
+      }
+      if (command === "refresh_daily_limit") {
+        backend = { ...backend, playedToday: 2, revision: backend.revision + 1 };
+        return structuredClone(backend);
+      }
+      return undefined;
+    },
+  });
+  await settle();
+  ui.testing.setToolkitSubTab("limit");
+  assert.equal(ui.testing.state().dailyLimitState.enabled, false);
+  assert.match(ui.app.innerHTML, /每日限局保护/);
+
+  // Cannot lock while disabled
+  ui.testing.setDailyLimitDraft("2026-12-16", 3);
+  ui.testing.askConfirmDailyLimitPlan();
+  assert.equal(ui.testing.state().dlConfirmPending, null);
+
+  // Enable and open confirmation modal before persisting
+  await ui.testing.toggleDailyLimitEnabled(true);
+  assert.equal(ui.testing.state().dailyLimitState.enabled, true);
+  ui.testing.askConfirmDailyLimitPlan();
+  assert.deepEqual(ui.testing.state().dlConfirmPending, { date: "2026-12-16", maxGames: 3 });
+  assert.match(ui.app.innerHTML, /一旦设置不能修改/);
+  assert.ok(!ui.nativeCalls.some(({ command }) => command === "set_daily_limit_plan"));
+
+  // Confirm lock persists today's plan and blocks modifying same day
+  await ui.testing.confirmLockDailyLimitPlan();
+  assert.equal(ui.testing.state().dlConfirmPending, null);
+  assert.equal(ui.testing.state().dailyLimitState.todayPlan.maxGames, 3);
+  assert.equal(ui.testing.state().dailyLimitState.canDisable, false);
+  assert.equal(ui.testing.state().dailyLimitState.canExitApp, false);
+  assert.equal(ui.testing.state().dailyLimitState.guardActive, true);
+  assert.match(ui.app.innerHTML, /防关闭绕过守护/);
+  assert.match(ui.app.innerHTML, /已锁定 · 当天结束前不可修改/);
+
+  // Attempting to re-lock today is blocked before modal
+  ui.testing.setDailyLimitDraft("2026-12-16", 5);
+  ui.testing.askConfirmDailyLimitPlan();
+  assert.equal(ui.testing.state().dlConfirmPending, null);
+
+  // Can schedule & lock a future date plan (e.g. tomorrow or any future date)
+  ui.testing.setDailyLimitDraft("2026-12-20", 1);
+  ui.testing.askConfirmDailyLimitPlan();
+  assert.deepEqual(ui.testing.state().dlConfirmPending, { date: "2026-12-20", maxGames: 1 });
+  await ui.testing.confirmLockDailyLimitPlan();
+  assert.equal(ui.testing.state().dailyLimitState.plans.length, 2);
+
+  // Refresh reads updated game count directly from LCU backend
+  await ui.testing.refreshDailyLimitData();
+  assert.equal(ui.testing.state().dailyLimitState.playedToday, 2);
 });

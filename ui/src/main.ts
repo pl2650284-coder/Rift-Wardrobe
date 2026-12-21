@@ -8,6 +8,7 @@ import {
   BookOpen,
   CheckCircle2,
   Check,
+  ChevronLeft,
   ChevronRight,
   CircleUser,
   Clock3,
@@ -50,7 +51,7 @@ import {
   Wrench,
   Zap,
 } from "lucide";
-import { DEFAULT_PREFERENCES } from "./data/mock";
+import { buildDemoMatchDetail, buildDemoMatchTimeline, DEFAULT_PREFERENCES } from "./data/mock";
 import type {
   AppPreferences,
   AssistantLog,
@@ -67,14 +68,19 @@ import type {
   ChampionPresetEntry,
   ChampionStat,
   ClaimRewardsResult,
+  DailyLimitSnapshot,
+  DailyLimitTriggeredEvent,
   FriendItem,
+  GameAssetMaps,
   LiveGameTimerSnapshot,
   MatchDetail,
+  MatchTimeline,
   NewsDataMeta,
   AugmentCombo,
   OngoingGameSnapshot,
   PlayerDetail,
   PositionKey,
+  ProfileModeFilter,
   ProfileSummary,
   RuntimeStatus,
   SavedPlayer,
@@ -82,7 +88,7 @@ import type {
   SummonerOverview,
 } from "./data/types";
 import { getAssistantLogs, getAugmentStats, getChampionStats, getNewsData } from "./services/mock";
-import { getProfileSummary } from "./services/profile";
+import { getMoreProfileMatches, getProfileSummary, mergeProfileMatches } from "./services/profile";
 import { createHextechView } from "./hextech-view";
 import { createRankingsView } from "./rankings-view";
 import { renderShell } from "./shell";
@@ -94,14 +100,31 @@ import {
   type CompanionBenchState,
   type CompanionTab,
 } from "./companion";
-import { renderProfileView, type OpenPlayerTab } from "./views/profile-view";
+import {
+  renderProfileView,
+  type OpenPlayerTab,
+  type ProfileChampSort,
+  type ProfileSideTab,
+} from "./views/profile-view";
+import type { MatchDetailTab } from "./views/player-detail-view";
 import { renderAutomationView, type AutomationSubTab } from "./views/automation-view";
 import { renderToolkitView, type ToolkitSubTab } from "./views/toolkit-view";
-import { renderSettingsView } from "./views/settings-view";
+import { renderSettingsView, type AppUpdateStatus } from "./views/settings-view";
 import type { HexDetail } from "./data/hextech";
-import { applyThemeAndAccent, isHexColor, isPresetAccent, watchSystemTheme, type ThemeMode } from "./theme";
+import { applyThemeAndAccent, isHexColor, isPresetAccent, normalizeAccent, resolveThemeBg, watchSystemTheme, type ThemeMode } from "./theme";
+import {
+  applyAfterRender,
+  bindGlobalMotionListeners,
+  captureBeforeRender,
+  closeOverlayAnimated,
+  ensurePersistentToast,
+  markFavoriteActivated,
+  markSwitchToggled,
+  markTableSortPending,
+} from "./motion";
 import "./styles.css";
 import "./immersive.css";
+import "./transitions.css";
 
 type ConnectionState = "disconnected" | "ready";
 
@@ -191,6 +214,7 @@ const iconSet = {
   BookOpen,
   CheckCircle2,
   Check,
+  ChevronLeft,
   ChevronRight,
   CircleUser,
   Clock3,
@@ -319,9 +343,22 @@ let matchDetailLoading = false;
 let matchDetailError: string | null = null;
 let matchDetail: MatchDetail | null = null;
 let matchDetailRequest = 0;
-let profileModeFilter: "all" | "排位赛" | "极地大乱斗" = "all";
+let matchDetailTab: MatchDetailTab = "overview";
+let matchTimeline: MatchTimeline | null = null;
+let matchTimelineLoading = false;
+let matchTimelineError: string | null = null;
+let matchTimelineRequest = 0;
+let gameAssetMaps: GameAssetMaps = { items: {}, spells: {}, perks: {}, augments: {} };
+let gameAssetMapsLoaded = false;
+let profileModeFilter: ProfileModeFilter = "all";
 let profileExpandedMatchId: string | null = null;
 let profileTrendMetric: "winRate" | "kda" = "winRate";
+let profileSideTab: ProfileSideTab = "trend";
+let profileMoreDataOpen = false;
+let profileChampSort: ProfileChampSort = "games";
+let profileLoadingMore = false;
+let profileHasMore = true;
+let profileNextBegIndex = 20;
 let newsMode: NewsMode = "rift";
 let newsTab: NewsTab = "ranking";
 let championRole: ChampionRole = "全部";
@@ -421,6 +458,40 @@ let tkFriendsLoading = false;
 let tkFriendQuery = "";
 let tkSelectedFriendIds = new Set<string>();
 let tkConfirmDeleteFriends = false;
+function localTodayYmd(): string {
+  const nowDate = new Date();
+  const y = nowDate.getFullYear();
+  const m = String(nowDate.getMonth() + 1).padStart(2, "0");
+  const d = String(nowDate.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+function defaultDailyLimitSnapshot(): DailyLimitSnapshot {
+  return {
+    enabled: false,
+    today: localTodayYmd(),
+    todayPlan: null,
+    plans: [],
+    canDisable: true,
+    canExitApp: true,
+    guardActive: false,
+    playedToday: 0,
+    inActiveGame: false,
+    limitReached: false,
+    exceeded: false,
+    dataSynced: false,
+    summonerName: null,
+    lastSyncMs: null,
+    lastKillMs: null,
+    revision: -1,
+    logs: [],
+  };
+}
+let dailyLimitState: DailyLimitSnapshot = defaultDailyLimitSnapshot();
+let dailyLimitBusy = false;
+let dlSelectedDate = localTodayYmd();
+let dlMaxGamesInput = "3";
+let dlConfirmPending: { date: string; maxGames: number } | null = null;
+let dlTriggeredAlert: DailyLimitTriggeredEvent | null = null;
 let dashboardLoading = true;
 let logsOpen = false;
 let newsDetailId: string | null = null;
@@ -431,8 +502,18 @@ const hextech = createHextechView({
   icon,
   image: renderGameIcon,
   openCompanionBuild: (heroId) => { void openCompanionWindow("build", heroId); },
+  onSort: markTableSortPending,
+  onCloseOverlay: (commit) => closeOverlayAnimated(app, ".detail-backdrop.hex-backdrop", "modal", commit),
 });
-const rankings = createRankingsView({ isNative: isTauri, activeMode: () => newsMode, render, escape: escapeHtml, icon, image: renderGameIcon });
+const rankings = createRankingsView({
+  isNative: isTauri,
+  activeMode: () => newsMode,
+  render,
+  escape: escapeHtml,
+  icon,
+  image: renderGameIcon,
+  onSort: markTableSortPending,
+});
 let autoAccept = DEFAULT_PREFERENCES.autoAccept;
 let autoAcceptDelaySeconds = DEFAULT_PREFERENCES.autoAcceptDelaySeconds;
 let autoAcceptReady = !isTauri;
@@ -446,6 +527,11 @@ let compactMode = DEFAULT_PREFERENCES.compactMode;
 let animationsEnabled = DEFAULT_PREFERENCES.animations;
 let themeMode: ThemeMode = DEFAULT_PREFERENCES.themeMode;
 let accentColor = DEFAULT_PREFERENCES.accentColor;
+let appVersion = "0.3.0";
+let updateStatus: AppUpdateStatus = "idle";
+let updateVersion: string | null = null;
+let updatePercent: number | null = null;
+let updateError: string | null = null;
 let toastTimer: number | undefined;
 let toastMessage: string | null = null;
 let toastKind: "info" | "error" = "info";
@@ -454,6 +540,10 @@ let cleanupAutomationListener: UnlistenFn | undefined;
 let cleanupAutoSelectListener: UnlistenFn | undefined;
 let cleanupAutoGameflowListener: UnlistenFn | undefined;
 let cleanupChampConfigListener: UnlistenFn | undefined;
+let cleanupDailyLimitListener: UnlistenFn | undefined;
+let cleanupDailyLimitTriggeredListener: UnlistenFn | undefined;
+let cleanupDailyLimitExitBlockedListener: UnlistenFn | undefined;
+let cleanupUpdateProgressListener: UnlistenFn | undefined;
 let cleanupAppearanceListener: UnlistenFn | undefined;
 let cleanupCompanionNavListener: UnlistenFn | undefined;
 let cleanupWindowResize: UnlistenFn | undefined;
@@ -471,6 +561,27 @@ let imageErrorNotice: string | null = null;
 const appRoot = document.querySelector<HTMLDivElement>("#app");
 if (!appRoot) throw new Error("app root is missing");
 const app: HTMLDivElement = appRoot;
+bindGlobalMotionListeners(app);
+
+let hasRenderedOnce = false;
+let lastRenderedViewKey = "";
+let pendingViewDirection: "forward" | "back" | "neutral" = "neutral";
+
+function computeViewKey(): string {
+  if (isCompanionWindow) return `companion:${companionTab}`;
+  if (currentRoute === "profile") return `profile:${profileMoreDataOpen ? "more" : activePlayerTab}`;
+  if (currentRoute === "automation") return `automation:${automationSubTab}`;
+  if (currentRoute === "toolkit") return `toolkit:${toolkitSubTab}`;
+  if (currentRoute === "news") return `news:${newsMode}:${newsTab}`;
+  return currentRoute;
+}
+
+function directionByOrder<T extends string>(order: readonly T[], prev: T, next: T): "forward" | "back" | "neutral" {
+  const a = order.indexOf(prev);
+  const b = order.indexOf(next);
+  if (a < 0 || b < 0 || a === b) return "neutral";
+  return b > a ? "forward" : "back";
+}
 
 const windowApi: WindowApi = {
   minimize: async () => {
@@ -544,8 +655,14 @@ function applyAppearance(): void {
   const resolved = applyThemeAndAccent(app, themeMode, accentColor);
   app.dataset.compact = String(compactMode);
   app.dataset.motion = String(animationsEnabled);
+  const portalToast = document.body?.querySelector<HTMLDivElement>(":scope > #toast-portal");
+  if (portalToast) {
+    portalToast.dataset.motion = String(animationsEnabled);
+    portalToast.style.color = "";
+    portalToast.style.backgroundColor = "";
+  }
   const metaTheme = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-  if (metaTheme) metaTheme.content = resolved === "dark" ? "#0f1115" : "#fafafa";
+  if (metaTheme) metaTheme.content = resolveThemeBg(resolved, accentColor);
 }
 
 function broadcastAppearance(): void {
@@ -700,17 +817,22 @@ async function sendOngoingToChampSelectChat(): Promise<void> {
   }
 }
 
-async function hydrateSavedPlayers(): Promise<void> {
-  const selfPuuid = profileData?.summoner.puuid || ongoingGame?.selfPuuid || "";
-  if (!isTauri || !selfPuuid) return;
+async function hydrateGameAssetMaps(): Promise<void> {
+  if (!isTauri || gameAssetMapsLoaded || snapshot.connection !== "ready") return;
   try {
-    const list = await invokeCommand<SavedPlayer[]>("list_saved_players", { selfPuuid });
-    if (Array.isArray(list)) {
-      savedPlayers = list;
+    const maps = await invokeCommand<GameAssetMaps>("get_game_asset_maps", {});
+    if (maps && typeof maps === "object") {
+      gameAssetMaps = {
+        items: maps.items ?? {},
+        spells: maps.spells ?? {},
+        perks: maps.perks ?? {},
+        augments: maps.augments ?? {},
+      };
+      gameAssetMapsLoaded = true;
       render();
     }
   } catch {
-    // Non-critical DB load.
+    // Fallback icon paths remain functional when asset maps are unavailable.
   }
 }
 
@@ -718,6 +840,9 @@ async function searchAndOpenPlayer(rawQuery: string): Promise<void> {
   const query = rawQuery.trim();
   if (!query || playerSearching) return;
   if (!isTauri) {
+    currentRoute = "profile";
+    profileMoreDataOpen = false;
+    playerSearchQuery = "";
     const demoPuuid = `demo-${encodeURIComponent(query)}`;
     await openPlayerTab(demoPuuid, query.split("#")[0] || query, true);
     return;
@@ -727,6 +852,9 @@ async function searchAndOpenPlayer(rawQuery: string): Promise<void> {
   try {
     const overview = await invokeCommand<SummonerOverview>("search_player", { query });
     playerSearchQuery = "";
+    currentRoute = "profile";
+    profileMoreDataOpen = false;
+    window.history.replaceState(null, "", "#profile");
     await openPlayerTab(overview.puuid, overview.gameName, true);
   } catch (error) {
     showToast(error instanceof Error ? error.message : String(error), "error");
@@ -739,12 +867,13 @@ async function searchAndOpenPlayer(rawQuery: string): Promise<void> {
 async function openPlayerTab(puuid: string, label: string, force = false): Promise<void> {
   let tab = openPlayerTabs.find((item) => item.puuid === puuid);
   if (!tab) {
-    tab = { puuid, label, detail: null, loading: false, error: null };
+    tab = { puuid, label, detail: null, loading: false, loadingMore: false, hasMore: true, error: null };
     openPlayerTabs = [...openPlayerTabs.slice(-4), tab];
   } else if (label && tab.label !== label) {
     tab.label = label;
   }
   activePlayerTab = puuid;
+  profileMoreDataOpen = false;
   tagDraft = tab.detail?.saved?.tag ?? "";
   noteDraft = tab.detail?.saved?.note ?? "";
   if (!force && tab.detail) {
@@ -752,6 +881,7 @@ async function openPlayerTab(puuid: string, label: string, force = false): Promi
     return;
   }
   tab.loading = true;
+  tab.hasMore = true;
   tab.error = null;
   render();
   try {
@@ -767,10 +897,13 @@ async function openPlayerTab(puuid: string, label: string, force = false): Promi
           iconPath: null,
           privacy: "PUBLIC",
         },
-        ranks: [{ queueType: "RANKED_SOLO_5x5", queueLabel: "单双排", tier: "翡翠", division: "II", ranked: true, points: 64, wins: 48, losses: 39, winRate: 55 }],
+        ranks: [
+          { queueType: "RANKED_SOLO_5x5", queueLabel: "单双排", tier: "翡翠", division: "II", ranked: true, points: 64, wins: 48, losses: 39, winRate: 55 },
+          { queueType: "RANKED_FLEX_SR", queueLabel: "灵活排位", tier: "铂金", division: "I", ranked: true, points: 32, wins: 19, losses: 14, winRate: 58 },
+        ],
         matches: [
-          { id: "demo:9001", gameId: 9001, championId: 67, champion: "薇恩", result: "win", mode: "单双排位", queueId: 420, kills: 11, deaths: 2, assists: 6, cs: 224, gold: 15200, damage: 34800, durationSeconds: 1740, playedAtMs: Date.now() - 3600_000, items: [3153, 3124] },
-          { id: "demo:9002", gameId: 9002, championId: 103, champion: "阿狸", result: "loss", mode: "极地大乱斗", queueId: 450, kills: 6, deaths: 7, assists: 12, cs: 62, gold: 12400, damage: 26100, durationSeconds: 1120, playedAtMs: Date.now() - 7200_000, items: [3089] },
+          { id: "demo:9001", gameId: 9001, championId: 67, champion: "薇恩", result: "win", mode: "单双排位", queueId: 420, role: "下路", champLevel: 16, kills: 11, deaths: 2, assists: 6, cs: 224, gold: 15200, damage: 34800, durationSeconds: 1740, playedAtMs: Date.now() - 3600_000, items: [3153, 3124, 3006, 3091, 3046], trinket: 3363, spell1Id: 4, spell2Id: 7, largestMultiKill: 3, firstBlood: true },
+          { id: "demo:9002", gameId: 9002, championId: 103, champion: "阿狸", result: "loss", mode: "极地大乱斗", queueId: 450, role: null, champLevel: 15, kills: 6, deaths: 7, assists: 12, cs: 62, gold: 12400, damage: 26100, durationSeconds: 1120, playedAtMs: Date.now() - 7200_000, items: [6655, 3020, 3089], trinket: 2052, spell1Id: 4, spell2Id: 32, largestMultiKill: 2, firstBlood: false },
         ],
         mastery: [
           { championId: 67, championName: "薇恩", level: 18, points: 245000 },
@@ -781,10 +914,12 @@ async function openPlayerTab(puuid: string, label: string, force = false): Promi
         encountered: [],
         warnings: [],
       };
+      tab.hasMore = false;
     } else {
       const detail = await invokeCommand<PlayerDetail>("get_player_detail", { puuid, begIndex: 0, endIndex: 19 });
       tab.detail = detail;
       tab.label = detail.summoner.gameName;
+      tab.hasMore = detail.matches.length >= 15;
     }
     if (activePlayerTab === puuid && tab.detail) {
       tagDraft = tab.detail.saved?.tag ?? "";
@@ -794,6 +929,36 @@ async function openPlayerTab(puuid: string, label: string, force = false): Promi
     tab.error = error instanceof Error ? error.message : String(error);
   } finally {
     tab.loading = false;
+    render();
+  }
+}
+
+async function loadMorePlayerMatches(puuid: string): Promise<void> {
+  const tab = openPlayerTabs.find((item) => item.puuid === puuid);
+  if (!tab || !tab.detail || tab.loadingMore || tab.hasMore === false) return;
+  if (!isTauri) {
+    tab.hasMore = false;
+    render();
+    return;
+  }
+  tab.loadingMore = true;
+  render();
+  try {
+    const begIndex = tab.detail.matches.length;
+    const endIndex = begIndex + 19;
+    const next = await invokeCommand<PlayerDetail>("get_player_detail", { puuid, begIndex, endIndex });
+    const seen = new Set(tab.detail.matches.map((m) => m.id));
+    const added = next.matches.filter((m) => !seen.has(m.id));
+    if (added.length === 0) {
+      tab.hasMore = false;
+    } else {
+      tab.detail.matches = [...tab.detail.matches, ...added].sort((a, b) => b.playedAtMs - a.playedAtMs);
+      tab.hasMore = next.matches.length >= 15;
+    }
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error), "error");
+  } finally {
+    tab.loadingMore = false;
     render();
   }
 }
@@ -815,32 +980,16 @@ async function openMatchDetail(gameId: number): Promise<void> {
   matchDetailLoading = true;
   matchDetailError = null;
   matchDetail = null;
+  matchDetailTab = "overview";
+  matchTimeline = null;
+  matchTimelineLoading = false;
+  matchTimelineError = null;
   render();
   try {
     if (!isTauri) {
-      matchDetail = {
-        gameId,
-        mode: "单双排位",
-        queueId: 420,
-        durationSeconds: 1740,
-        playedAtMs: Date.now() - 3600_000,
-        teams: [
-          {
-            teamId: 100, win: true, kills: 28, deaths: 14, assists: 51, totalDamage: 124000, totalGold: 64200,
-            players: [
-              { puuid: "demo-self", gameName: "峡印演示", tagLine: "CN1", teamId: 100, championId: 67, championName: "薇恩", kills: 11, deaths: 2, assists: 6, cs: 224, gold: 15200, damage: 34800, damageTaken: 14200, visionScore: 22, win: true, items: [3153, 3124], spell1Id: 4, spell2Id: 7, role: "下路", isSelf: true },
-              { puuid: "demo-mate-1", gameName: "轻舟过万山", tagLine: "2048", teamId: 100, championId: 117, championName: "璐璐", kills: 2, deaths: 1, assists: 20, cs: 34, gold: 10400, damage: 11200, damageTaken: 10800, visionScore: 48, win: true, items: [], spell1Id: 4, spell2Id: 3, role: "辅助", isSelf: false },
-            ],
-          },
-          {
-            teamId: 200, win: false, kills: 14, deaths: 28, assists: 24, totalDamage: 92000, totalGold: 53100,
-            players: [
-              { puuid: "demo-enemy-1", gameName: "晚风知我意", tagLine: "8848", teamId: 200, championId: 103, championName: "阿狸", kills: 6, deaths: 6, assists: 4, cs: 196, gold: 11800, damage: 26100, damageTaken: 18500, visionScore: 19, win: false, items: [], spell1Id: 4, spell2Id: 14, role: "中路", isSelf: false },
-            ],
-          },
-        ],
-      };
+      matchDetail = buildDemoMatchDetail(gameId);
     } else {
+      void hydrateGameAssetMaps();
       const detail = await invokeCommand<MatchDetail>("get_match_detail", { gameId });
       if (req !== matchDetailRequest) return;
       matchDetail = detail;
@@ -851,6 +1000,33 @@ async function openMatchDetail(gameId: number): Promise<void> {
   } finally {
     if (req === matchDetailRequest) {
       matchDetailLoading = false;
+      render();
+    }
+  }
+}
+
+async function loadMatchTimeline(gameId: number): Promise<void> {
+  if (!Number.isInteger(gameId) || gameId <= 0) return;
+  if (matchTimeline?.gameId === gameId && !matchTimelineError) return;
+  const req = ++matchTimelineRequest;
+  matchTimelineLoading = true;
+  matchTimelineError = null;
+  render();
+  try {
+    if (!isTauri) {
+      matchTimeline = buildDemoMatchTimeline(gameId);
+    } else {
+      const tl = await invokeCommand<MatchTimeline>("get_match_timeline", { gameId });
+      if (req !== matchTimelineRequest) return;
+      matchTimeline = tl;
+    }
+  } catch (error) {
+    if (req !== matchTimelineRequest) return;
+    matchTimeline = null;
+    matchTimelineError = error instanceof Error ? error.message : String(error);
+  } finally {
+    if (req === matchTimelineRequest) {
+      matchTimelineLoading = false;
       render();
     }
   }
@@ -962,7 +1138,12 @@ function clearProfileData(): void {
   profileData = null;
   profileError = null;
   profileLoading = false;
+  profileLoadingMore = false;
+  profileHasMore = true;
+  profileNextBegIndex = 20;
+  profileMoreDataOpen = false;
   profileLastAttemptMs = 0;
+  gameAssetMapsLoaded = false;
 }
 
 async function hydrateProfileData(): Promise<void> {
@@ -982,7 +1163,9 @@ async function hydrateProfileData(): Promise<void> {
     if (requestId !== profileRequestId) return;
     profile.assets.favorites = favoriteSkinIds.size;
     profileData = profile;
-    void hydrateSavedPlayers();
+    profileNextBegIndex = Math.max(20, profile.matchCount);
+    profileHasMore = isTauri ? profile.matchCount >= 15 : false;
+    void hydrateGameAssetMaps();
   } catch (error) {
     if (requestId !== profileRequestId) return;
     profileData = null;
@@ -990,6 +1173,37 @@ async function hydrateProfileData(): Promise<void> {
   } finally {
     if (requestId === profileRequestId) {
       profileLoading = false;
+      render();
+    }
+  }
+}
+
+async function loadMoreProfileMatches(): Promise<void> {
+  if (!profileData || profileLoadingMore || !profileHasMore) return;
+  if (!isTauri) {
+    profileHasMore = false;
+    render();
+    return;
+  }
+  const requestId = profileRequestId;
+  profileLoadingMore = true;
+  render();
+  try {
+    const extra = await getMoreProfileMatches(profileNextBegIndex, profileNextBegIndex + 19);
+    if (requestId !== profileRequestId || !profileData) return;
+    const prevCount = profileData.recentGames.length;
+    profileData = mergeProfileMatches(profileData, extra);
+    profileNextBegIndex += 20;
+    if (extra.length === 0 || profileData.recentGames.length === prevCount) {
+      profileHasMore = false;
+    } else if (extra.length < 15) {
+      profileHasMore = false;
+    }
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error), "error");
+  } finally {
+    if (requestId === profileRequestId) {
+      profileLoadingMore = false;
       render();
     }
   }
@@ -1025,7 +1239,7 @@ function loadLocalPreferences(): void {
       themeMode = preferences.themeMode;
     }
     if (typeof preferences.accentColor === "string" && (isPresetAccent(preferences.accentColor) || isHexColor(preferences.accentColor))) {
-      accentColor = preferences.accentColor;
+      accentColor = normalizeAccent(preferences.accentColor);
     }
     if (typeof preferences.compactMode === "boolean") compactMode = preferences.compactMode;
     if (typeof preferences.animations === "boolean") animationsEnabled = preferences.animations;
@@ -1067,33 +1281,6 @@ function cacheImage(path: string, dataUrl: string): void {
   imageCache.set(path, dataUrl);
 }
 
-function connectionLabel(): string {
-  if (snapshot.connection === "ready" && snapshot.active) return "选人中";
-  if (snapshot.connection === "ready") return "已连接";
-  return "未连接";
-}
-
-function connectionTitle(): string {
-  if (snapshot.connection === "ready") return connectionLabel();
-  const reason = snapshot.writeBlockReason ?? "";
-  if (reason === "league-client-not-found" || reason === "No active League client credentials were found") {
-    return "未找到客户端连接信息";
-  }
-  if (reason === "Could not communicate with the local League client") {
-    return "已发现客户端，但本地连接失败";
-  }
-  if (reason.startsWith("LCU request failed with HTTP 401")) {
-    return "客户端连接信息已过期";
-  }
-  if (reason.startsWith("LCU request failed with HTTP ")) {
-    return "客户端接口连接失败";
-  }
-  if (reason.startsWith("LCU returned an unsupported response:")) {
-    return "客户端接口返回了无法识别的数据";
-  }
-  return reason || "未连接到客户端，助手会在后台自动重试";
-}
-
 function phaseLabel(): string {
   const labels: Record<string, string> = {
     ChampSelect: "英雄选择",
@@ -1133,8 +1320,12 @@ function favoriteLabel(skin: Skin): string {
 }
 
 function toggleFavorite(skinId: number): void {
-  if (favoriteSkinIds.has(skinId)) favoriteSkinIds.delete(skinId);
-  else favoriteSkinIds.add(skinId);
+  if (favoriteSkinIds.has(skinId)) {
+    favoriteSkinIds.delete(skinId);
+  } else {
+    favoriteSkinIds.add(skinId);
+    markFavoriteActivated(skinId);
+  }
   persistFavorites();
   if (profileData) profileData.assets.favorites = favoriteSkinIds.size;
   render();
@@ -1150,6 +1341,70 @@ function renderSkinCard(skin: Skin): string {
       </button>
       <button class="favorite-button ${favorite ? "favorite-button--active" : ""}" data-favorite-id="${skin.id}" aria-label="${escapeHtml(favoriteLabel(skin))}" aria-pressed="${favorite}" title="${escapeHtml(favoriteLabel(skin))}">${icon("heart", 15)}</button>
     </article>`;
+}
+
+function renderDailyLimitConfirmDialog(): string {
+  if (!dlConfirmPending) return "";
+  const { date, maxGames } = dlConfirmPending;
+  const isToday = date === dailyLimitState.today;
+  const alreadyOverOrReached = isToday && dailyLimitState.dataSynced && dailyLimitState.playedToday >= maxGames;
+  return `
+    <div class="modal-backdrop" data-action="dl-cancel-confirm">
+      <section class="settings-dialog dl-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="dl-confirm-title">
+        <header class="settings-head">
+          <div><span class="eyebrow">CONFIRM LOCK</span><h2 id="dl-confirm-title">确认锁定每日限局计划</h2></div>
+          <button class="icon-button" data-action="dl-cancel-confirm" aria-label="取消锁定">${icon("x", 18)}</button>
+        </header>
+        <div class="dl-confirm-body">
+          <div class="dl-confirm-summary">
+            <div><span>计划日期</span><strong class="num">${escapeHtml(date)}${isToday ? "（今天）" : ""}</strong></div>
+            <div><span>最多游玩局数</span><strong class="num">${maxGames === 0 ? "0 把（当日禁玩）" : `${maxGames} 把`}</strong></div>
+          </div>
+          <div class="dl-confirm-warning">
+            <strong>一旦设置不能修改！</strong>
+            锁定后将无法修改、删除或提前关闭此功能，且当日生效期间不可通过退出/关闭本应用绕过（后台守护进程与系统计划任务会持续生效），直到 ${escapeHtml(date)} 23:59:59 当天结束。系统将直接根据读取的英雄联盟游戏数据判定，达到或超出规定对局数将直接终止游戏进程。
+          </div>
+          ${alreadyOverOrReached
+            ? `<div class="dl-confirm-extra">注意：当前已读取到您今日完成 ${dailyLimitState.playedToday} 把对局，锁定后将立即生效；若继续开局或已超出上限，游戏进程将被直接终止。</div>`
+            : ""}
+        </div>
+        <footer class="settings-foot">
+          <span>请确认计划无误后再锁定</span>
+          <div class="dl-confirm-actions">
+            <button class="secondary-button" data-action="dl-cancel-confirm" ${dailyLimitBusy ? "disabled" : ""}>取消</button>
+            <button class="primary-button tk-danger-btn" data-action="dl-confirm-lock" ${dailyLimitBusy ? "disabled" : ""}>确认锁定（不可修改）</button>
+          </div>
+        </footer>
+      </section>
+    </div>`;
+}
+
+function renderDailyLimitTriggeredDialog(): string {
+  if (!dlTriggeredAlert) return "";
+  const { date, playedToday, maxGames, reason } = dlTriggeredAlert;
+  return `
+    <div class="modal-backdrop" data-action="dl-close-alert">
+      <section class="settings-dialog dl-confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="dl-alert-title">
+        <header class="settings-head">
+          <div><span class="eyebrow">DAILY LIMIT REACHED</span><h2 id="dl-alert-title">已终止英雄联盟进程</h2></div>
+          <button class="icon-button" data-action="dl-close-alert" aria-label="关闭提醒">${icon("x", 18)}</button>
+        </header>
+        <div class="dl-confirm-body">
+          <div class="dl-confirm-summary">
+            <div><span>生效日期</span><strong class="num">${escapeHtml(date || dailyLimitState.today)}</strong></div>
+            <div><span>今日已玩 / 上限</span><strong class="num">${playedToday} / ${maxGames} 把</strong></div>
+          </div>
+          <div class="dl-confirm-warning">
+            <strong>已触发每日限局保护</strong>
+            ${escapeHtml(reason)}
+          </div>
+        </div>
+        <footer class="settings-foot">
+          <span>当天结束前无法继续游玩，请合理休息</span>
+          <button class="primary-button" data-action="dl-close-alert">我知道了</button>
+        </footer>
+      </section>
+    </div>`;
 }
 
 function renderSettingsDialog(): string {
@@ -1272,28 +1527,32 @@ function renderProfilePage(): string {
     connected: snapshot.connection === "ready",
     profileData,
     profileLoading,
+    profileLoadingMore,
+    profileHasMore,
     profileError,
     profileModeFilter,
     profileExpandedMatchId,
     profileTrendMetric,
+    profileSideTab,
+    profileMoreDataOpen,
+    profileChampSort,
     favoritesCount: favoriteSkinIds.size,
     activePlayerTab,
     openPlayerTabs,
-    playerSearchQuery,
-    playerSearching,
-    tagDraft,
-    noteDraft,
-    savingTag,
-    savedPlayers,
-    savedPlayersOpen,
     matchDetailOpen,
     matchDetailLoading,
     matchDetailError,
     matchDetail,
+    matchDetailTab,
+    matchTimeline,
+    matchTimelineLoading,
+    matchTimelineError,
+    gameAssetMaps,
     escape: escapeHtml,
     icon,
     formatTime,
     renderChampionIcon,
+    renderAssetIcon,
   });
 }
 
@@ -1304,15 +1563,46 @@ function newsPercent(value: number | null): string {
 function renderGameIcon(name: string, color: string, path?: string, url?: string, kind = "champion", extraClass = ""): string {
   const key = path || url;
   const cached = key ? gameIconCache.get(key) : undefined;
-  const fallback = kind === "augment" ? icon("sparkles", 14) : escapeHtml(Array.from(name).slice(0, 2).join(""));
+  const fallback = kind === "augment"
+    ? icon("sparkles", 14)
+    : kind === "item" || kind === "spell" || kind === "perk"
+      ? escapeHtml(Array.from(name).slice(0, 1).join(""))
+      : escapeHtml(Array.from(name).slice(0, 2).join(""));
   const attributes = key ? ` data-game-icon="${escapeHtml(key)}" data-icon-path="${escapeHtml(path ?? "")}" data-icon-url="${escapeHtml(url ?? "")}"` : "";
-  return `<span class="${kind}-token game-icon ${extraClass}" style="--token-color:${escapeHtml(color)}" role="img" aria-label="${escapeHtml(name)}"${attributes}>${cached ? `<img src="${cached}" alt="" />` : fallback}</span>`;
+  return `<span class="${kind}-token game-icon ${extraClass}" style="--token-color:${escapeHtml(color)}" role="img" title="${escapeHtml(name)}" aria-label="${escapeHtml(name)}"${attributes}>${cached ? `<img src="${cached}" alt="" />` : fallback}</span>`;
 }
 
 function renderChampionIcon(id: number | undefined, name: string, color: string, extraClass = ""): string {
   const champion = championStats.find((item) => item.id === id);
   const path = id ? `/lol-game-data/assets/v1/champion-icons/${id}.png` : undefined;
   return renderGameIcon(name, color, path, champion?.iconUrl, "champion", extraClass);
+}
+
+const SPELL_FALLBACK_NAMES: Record<number, string> = {
+  1: "净化", 3: "虚弱", 4: "闪现", 6: "幽灵疾步", 7: "治疗术",
+  11: "惩戒", 12: "传送", 13: "清晰术", 14: "引燃", 21: "屏障", 32: "标记",
+};
+
+function renderAssetIcon(kind: "item" | "spell" | "perk" | "augment", id: number, extraClass = ""): string {
+  const key = String(id);
+  const map = kind === "item"
+    ? gameAssetMaps.items
+    : kind === "spell"
+      ? gameAssetMaps.spells
+      : kind === "perk"
+        ? gameAssetMaps.perks
+        : gameAssetMaps.augments;
+  const entry = map[key];
+  const name = entry?.name
+    ?? (kind === "spell" ? (SPELL_FALLBACK_NAMES[id] ?? `技能 ${id}`)
+      : kind === "item" ? `装备 ${id}`
+        : kind === "perk" ? `符文 ${id}`
+          : `强化 ${id}`);
+  const path = entry?.iconPath;
+  const url = kind === "item" && id > 0
+    ? `https://game.gtimg.cn/images/lol/act/img/item/${id}.png`
+    : undefined;
+  return renderGameIcon(name, "var(--surface-raised)", path, url, kind, extraClass);
 }
 
 function loadGameIcons(): void {
@@ -1327,10 +1617,10 @@ function loadGameIcons(): void {
     const key = element.dataset.gameIcon!;
     if (element.querySelector("img") || gameIconRequests.has(key) || gameIconFailures.has(key)) return false;
     const bounds = element.getBoundingClientRect();
-    return bounds.width > 0 && bounds.bottom > 62 && bounds.top < window.innerHeight;
+    return bounds.width > 0 && bounds.bottom > 48 && bounds.top < window.innerHeight + 240;
   });
   for (const element of candidates) {
-    if (gameIconRequests.size >= 4) break;
+    if (gameIconRequests.size >= 6) break;
     const key = element.dataset.gameIcon!;
     if (gameIconRequests.has(key)) continue;
     gameIconRequests.add(key);
@@ -1339,7 +1629,7 @@ function loadGameIcons(): void {
       url: element.dataset.iconUrl || null,
     }).then((dataUrl) => {
       if (!/^data:image\/(png|jpeg|webp|gif|avif);base64,[a-zA-Z0-9+/=]+$/.test(dataUrl)) throw new Error("Invalid game icon response");
-      if (gameIconCache.size >= 256) gameIconCache.delete(gameIconCache.keys().next().value!);
+      if (gameIconCache.size >= 600) gameIconCache.delete(gameIconCache.keys().next().value!);
       gameIconCache.set(key, dataUrl);
       for (const target of app.querySelectorAll<HTMLElement>("[data-game-icon]")) {
         if (target.dataset.gameIcon === key) target.innerHTML = `<img src="${dataUrl}" alt="" />`;
@@ -1390,12 +1680,14 @@ function renderNewsTabs(): string {
 
 function selectNewsMode(mode: string): void {
   if (!Object.hasOwn(NEWS_MODES, mode)) return;
+  const order = Object.keys(NEWS_MODES) as NewsMode[];
+  pendingViewDirection = directionByOrder(order, newsMode, mode as NewsMode);
   newsMode = mode as NewsMode;
   newsTab = "ranking";
   newsDetailId = null;
   newsQuery = "";
   championRole = "全部";
-  if (!hextech.closeDetail()) render();
+  if (!hextech.closeDetail(false)) render();
   loadNewsRanking();
 }
 
@@ -1509,6 +1801,10 @@ function renderToolkitPage(): string {
     friendQuery: tkFriendQuery,
     selectedFriendIds: tkSelectedFriendIds,
     confirmDeleteFriends: tkConfirmDeleteFriends,
+    dailyLimit: dailyLimitState,
+    dailyLimitBusy,
+    dailyLimitDate: dlSelectedDate,
+    dailyLimitMaxGames: dlMaxGamesInput,
     escape: escapeHtml,
   });
 }
@@ -1525,6 +1821,11 @@ function renderSettingsPage(): string {
     autoSkin,
     notifyEnabled,
     launchAtStartup,
+    appVersion,
+    updateStatus,
+    updateVersion,
+    updatePercent,
+    updateError,
     preferenceRow,
     autoAcceptDelaySelect,
     escape: escapeHtml,
@@ -1532,14 +1833,32 @@ function renderSettingsPage(): string {
   });
 }
 
+function renderFallbackToast(): string {
+  // In real browsers / WebView2, #toast-portal lives persistently on document.body
+  // so innerHTML re-renders never interrupt toast enter/exit transitions.
+  if (typeof document !== "undefined" && document.body) return "";
+  return `<div id="toast" class="toast ${toastMessage ? "toast--visible" : ""}" data-kind="${toastKind}" aria-live="polite">${toastMessage ? escapeHtml(toastMessage) : ""}</div>`;
+}
+
 function renderAppShell(content: string): string {
-  const connection = `<span class="shell-connection ${snapshot.connection === "ready" ? "status-ready" : "status-offline"}" title="${escapeHtml(connectionTitle())}"><span class="connection-dot"></span>${!isTauri ? "演示" : escapeHtml(connectionLabel())}</span>`;
-  return renderShell({ route: currentRoute, content, windowActions: renderWindowActions(), connection, connected: isTauri && snapshot.connection === "ready", themeMode, icon })
+  return renderShell({
+    route: currentRoute,
+    content,
+    windowActions: renderWindowActions(),
+    connected: isTauri && snapshot.connection === "ready",
+    playerSearchQuery,
+    playerSearching,
+    escape: escapeHtml,
+    icon,
+  })
     + renderSettingsDialog()
-    + `<div id="toast" class="toast ${toastMessage ? "toast--visible" : ""}" data-kind="${toastKind}" aria-live="polite">${toastMessage ? escapeHtml(toastMessage) : ""}</div>`;
+    + renderDailyLimitConfirmDialog()
+    + renderDailyLimitTriggeredDialog()
+    + renderFallbackToast();
 }
 
 function renderCompanionWindow(): void {
+  const before = captureBeforeRender(app, lastRenderedViewKey);
   const previousBody = app.querySelector<HTMLElement>(".companion-body");
   const bodyScrollTop = previousBody?.scrollTop ?? 0;
   const restoreSearchFocus = document.activeElement instanceof HTMLInputElement
@@ -1583,12 +1902,21 @@ function renderCompanionWindow(): void {
     phaseLabel,
     blockReason: writeBlockLabel,
     filteredSkins,
-  }) + `<div id="toast" class="toast ${toastMessage ? "toast--visible" : ""}" data-kind="${toastKind}" aria-live="polite">${toastMessage ? escapeHtml(toastMessage) : ""}</div>`;
+  });
   app.innerHTML = html;
   const currentBody = app.querySelector<HTMLElement>(".companion-body");
   if (currentBody && bodyScrollTop > 0) currentBody.scrollTop = bodyScrollTop;
   wireEvents();
   refreshIcons();
+  const nextViewKey = computeViewKey();
+  applyAfterRender(app, before, {
+    viewKey: nextViewKey,
+    viewDirection: pendingViewDirection,
+    isFirstRender: !hasRenderedOnce,
+  });
+  hasRenderedOnce = true;
+  lastRenderedViewKey = nextViewKey;
+  pendingViewDirection = "neutral";
   if (restoreSearchFocus) {
     const input = app.querySelector<HTMLInputElement>("[data-search]");
     input?.focus({ preventScroll: true });
@@ -1620,6 +1948,7 @@ function render(): void {
     renderCompanionWindow();
     return;
   }
+  const before = captureBeforeRender(app, lastRenderedViewKey);
   const previousHex = app.querySelector<HTMLElement>(".hex-detail");
   const hexScroll = previousHex?.scrollTop ?? 0;
   const hexInput = app.querySelector<HTMLInputElement>("[data-hex-search]:focus, [data-hex-rune-search]:focus, [data-ranking-search]:focus");
@@ -1644,6 +1973,15 @@ function render(): void {
   }
   hextech.bind(app);
   rankings.bind(app);
+  const nextViewKey = computeViewKey();
+  applyAfterRender(app, before, {
+    viewKey: nextViewKey,
+    viewDirection: pendingViewDirection,
+    isFirstRender: !hasRenderedOnce,
+  });
+  hasRenderedOnce = true;
+  lastRenderedViewKey = nextViewKey;
+  pendingViewDirection = "neutral";
   const currentHex = app.querySelector<HTMLElement>(".hex-detail");
   if (currentHex) {
     currentHex.scrollTop = hexScroll;
@@ -1728,15 +2066,30 @@ async function loadSkinImages(): Promise<void> {
 function showToast(message: string, kind: "info" | "error" = "info"): void {
   toastMessage = message;
   toastKind = kind;
-  const toast = document.querySelector<HTMLDivElement>("#toast");
+  const toast = ensurePersistentToast(app);
   if (!toast) return;
   window.clearTimeout(toastTimer);
+  if (typeof getComputedStyle === "function") {
+    const cs = getComputedStyle(app);
+    toast.style.setProperty("--text", cs.getPropertyValue("--text"));
+    toast.style.setProperty("--surface", cs.getPropertyValue("--surface"));
+    toast.style.setProperty("--surface-raised", cs.getPropertyValue("--surface-raised"));
+    toast.style.setProperty("--line-strong", cs.getPropertyValue("--line-strong"));
+    toast.style.setProperty("--negative", cs.getPropertyValue("--negative"));
+  }
   toast.textContent = message;
   toast.dataset.kind = kind;
-  toast.classList.add("toast--visible");
+  if (!toast.classList.contains("toast--visible")) {
+    void toast.offsetWidth;
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => toast.classList.add("toast--visible"));
+    } else {
+      toast.classList.add("toast--visible");
+    }
+  }
   toastTimer = window.setTimeout(() => {
     toastMessage = null;
-    document.querySelector<HTMLDivElement>("#toast")?.classList.remove("toast--visible");
+    toast.classList.remove("toast--visible");
   }, 2800);
 }
 
@@ -1906,6 +2259,97 @@ async function clearImageCache(): Promise<void> {
   showToast("图片缓存已清除，正在重新加载");
 }
 
+type AppUpdateCheckResult = {
+  currentVersion: string;
+  available: boolean;
+  version: string | null;
+  body: string | null;
+  date: string | null;
+};
+
+type AppUpdateProgressPayload = {
+  stage: "downloading" | "installing";
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
+};
+
+async function hydrateAppVersion(): Promise<void> {
+  if (!isTauri) return;
+  try {
+    const version = await invokeCommand<string>("get_app_version", {});
+    if (typeof version === "string" && version.trim()) {
+      appVersion = version.trim();
+      if (currentRoute === "settings") render();
+    }
+  } catch {
+    // Keep fallback version string.
+  }
+}
+
+async function checkAppUpdate(silent = false): Promise<void> {
+  if (updateStatus === "checking" || updateStatus === "downloading" || updateStatus === "installing") return;
+  if (!isTauri) {
+    if (!silent) {
+      updateStatus = "up-to-date";
+      updateError = null;
+      render();
+      showToast(`演示模式：当前已是最新版本 v${appVersion}`);
+    }
+    return;
+  }
+  updateStatus = "checking";
+  updateError = null;
+  if (!silent) render();
+  try {
+    const info = await invokeCommand<AppUpdateCheckResult>("check_app_update", {});
+    if (info.currentVersion) appVersion = info.currentVersion;
+    if (info.available && info.version) {
+      updateStatus = "available";
+      updateVersion = info.version;
+      updateError = null;
+      render();
+      showToast(`发现新版本 v${info.version}，可在「设置 → 版本与更新」一键覆盖升级`);
+    } else {
+      updateStatus = "up-to-date";
+      updateVersion = null;
+      updateError = null;
+      if (!silent) {
+        render();
+        showToast(`当前已是最新版本 v${appVersion}`);
+      }
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (silent) {
+      updateStatus = "idle";
+      updateError = null;
+    } else {
+      updateStatus = "error";
+      updateError = "检查失败";
+      render();
+      showToast(message, "error");
+    }
+  }
+}
+
+async function installAppUpdate(): Promise<void> {
+  if (!isTauri || updateStatus === "downloading" || updateStatus === "installing") return;
+  updateStatus = "downloading";
+  updatePercent = 0;
+  updateError = null;
+  render();
+  try {
+    await invokeCommand("install_app_update", {});
+  } catch (error) {
+    updateStatus = "error";
+    updateError = "更新失败";
+    updatePercent = null;
+    render();
+    showToast(error instanceof Error ? error.message : String(error), "error");
+  }
+}
+
 async function updateLaunchAtStartup(enabled: boolean): Promise<void> {
   if (settingsBusy) return;
   settingsBusy = true;
@@ -1972,14 +2416,20 @@ function wireEvents(): void {
     });
   });
   app.querySelectorAll<HTMLInputElement>("[data-setting]").forEach((element) => element.addEventListener("change", () => {
-    if (element.dataset.setting === "launch-at-startup") void updateLaunchAtStartup(element.checked);
+    if (element.dataset.setting === "launch-at-startup") {
+      markSwitchToggled('[data-setting="launch-at-startup"]', element.checked);
+      void updateLaunchAtStartup(element.checked);
+    }
   }));
   app.querySelectorAll<HTMLElement>("[data-route]").forEach((element) => element.addEventListener("click", () => {
     const route = element.dataset.route;
     if (!route || !isAppRoute(route)) return;
     currentRoute = route;
     if (route === "news") loadNewsRanking();
-    if (route === "toolkit") void hydrateRuntimeStatus();
+    if (route === "toolkit") {
+      void hydrateRuntimeStatus();
+      void hydrateDailyLimit();
+    }
     window.history.replaceState(null, "", `#${route}`);
     settingsOpen = false;
     render();
@@ -2018,6 +2468,7 @@ function wireEvents(): void {
     const input = event.currentTarget;
     if (!(input instanceof HTMLInputElement)) return;
     const key = input.dataset.pref;
+    if (key) markSwitchToggled(`[data-pref="${key}"]`, input.checked);
     if (key === "autoAccept") {
       void updateAutoAccept(input.checked);
       return;
@@ -2068,12 +2519,28 @@ function wireEvents(): void {
     const label = input.parentElement?.querySelector("span");
     if (label) label.textContent = accentColor.toUpperCase();
     input.parentElement?.classList.add("is-active");
-    app.querySelectorAll(".accent-swatch--active").forEach((sw) => sw.classList.remove("accent-swatch--active"));
+    app.querySelectorAll(".accent-swatch--active, .theme-chip--active").forEach((sw) => {
+      sw.classList.remove("accent-swatch--active", "theme-chip--active");
+      sw.setAttribute("aria-checked", "false");
+    });
   });
   app.querySelectorAll<HTMLElement>("[data-profile-mode]").forEach((element) => element.addEventListener("click", () => {
     const mode = element.dataset.profileMode;
-    if (mode !== "all" && mode !== "排位赛" && mode !== "极地大乱斗") return;
+    if (mode !== "all" && mode !== "ranked" && mode !== "aram" && mode !== "hextech" && mode !== "other") return;
     profileModeFilter = mode;
+    render();
+  }));
+  app.querySelectorAll<HTMLElement>("[data-profile-side]").forEach((element) => element.addEventListener("click", () => {
+    const side = element.dataset.profileSide;
+    if (side !== "trend" && side !== "mastery" && side !== "roles") return;
+    profileSideTab = side;
+    render();
+  }));
+  app.querySelectorAll<HTMLElement>("[data-profile-champ-sort]").forEach((element) => element.addEventListener("click", () => {
+    const sort = element.dataset.profileChampSort;
+    if (sort !== "games" && sort !== "winRate" && sort !== "kda" && sort !== "damage") return;
+    markTableSortPending();
+    profileChampSort = sort;
     render();
   }));
   app.querySelectorAll<HTMLElement>("[data-profile-match]").forEach((element) => element.addEventListener("click", () => {
@@ -2091,6 +2558,7 @@ function wireEvents(): void {
   app.querySelectorAll<HTMLElement>("[data-companion-tab]").forEach((element) => element.addEventListener("click", () => {
     const tab = element.dataset.companionTab;
     if (tab !== "skin" && tab !== "build" && tab !== "ongoing" && tab !== "timer") return;
+    pendingViewDirection = directionByOrder(["skin", "build", "ongoing", "timer"] as const, companionTab, tab);
     companionTab = tab;
     if (tab === "build") {
       void loadCompanionBuild(companionBuildHeroId ?? snapshot.championId);
@@ -2130,9 +2598,27 @@ function wireEvents(): void {
     const tab = openPlayerTabs.find((t) => t.puuid === puuid);
     void openPlayerTab(puuid, tab?.label ?? puuid.slice(0, 8), true);
   }));
+  app.querySelectorAll<HTMLElement>("[data-player-load-more]").forEach((element) => element.addEventListener("click", () => {
+    const puuid = element.dataset.playerLoadMore;
+    if (puuid) void loadMorePlayerMatches(puuid);
+  }));
   app.querySelectorAll<HTMLElement>("[data-match-detail]").forEach((element) => element.addEventListener("click", () => {
     const gid = Number(element.dataset.matchDetail);
     if (Number.isInteger(gid) && gid > 0) void openMatchDetail(gid);
+  }));
+  app.querySelectorAll<HTMLElement>("[data-match-detail-tab]").forEach((element) => element.addEventListener("click", () => {
+    const tab = element.dataset.matchDetailTab;
+    if (tab !== "overview" && tab !== "stats" && tab !== "timeline") return;
+    matchDetailTab = tab;
+    render();
+    if (tab === "timeline" && matchDetail) {
+      void loadMatchTimeline(matchDetail.gameId);
+    }
+  }));
+  app.querySelectorAll<HTMLElement>("[data-copy-game-id]").forEach((element) => element.addEventListener("click", () => {
+    const gid = element.dataset.copyGameId;
+    if (!gid) return;
+    void navigator.clipboard?.writeText(gid).then(() => showToast(`已复制对局 ID：${gid}`)).catch(() => {});
   }));
   app.querySelectorAll<HTMLElement>("[data-open-player-puuid]").forEach((element) => element.addEventListener("click", () => {
     const puuid = element.dataset.openPlayerPuuid;
@@ -2185,13 +2671,17 @@ function wireEvents(): void {
   app.querySelectorAll<HTMLElement>("[data-auto-tab]").forEach((element) => element.addEventListener("click", () => {
     const tab = element.dataset.autoTab;
     if (tab !== "flow" && tab !== "select" && tab !== "champ-config" && tab !== "logs") return;
+    pendingViewDirection = directionByOrder(["flow", "select", "champ-config", "logs"] as const, automationSubTab, tab);
     automationSubTab = tab;
     if (tab === "select" || tab === "champ-config") void hydrateChampionCatalog();
     render();
   }));
   app.querySelector<HTMLInputElement>("[data-cc-enabled]")?.addEventListener("change", (event) => {
     const input = event.currentTarget;
-    if (input instanceof HTMLInputElement) void toggleAutoChampConfigEnabled(input.checked);
+    if (input instanceof HTMLInputElement) {
+      markSwitchToggled("[data-cc-enabled]", input.checked);
+      void toggleAutoChampConfigEnabled(input.checked);
+    }
   });
   app.querySelector<HTMLSelectElement>("[data-cc-champ]")?.addEventListener("change", (event) => {
     const select = event.currentTarget as HTMLSelectElement;
@@ -2229,10 +2719,47 @@ function wireEvents(): void {
   }));
   app.querySelectorAll<HTMLElement>("[data-tk-tab]").forEach((el) => el.addEventListener("click", () => {
     const tab = el.dataset.tkTab;
-    if (tab !== "lobby" && tab !== "persona" && tab !== "friends") return;
+    if (tab !== "lobby" && tab !== "persona" && tab !== "friends" && tab !== "limit") return;
+    pendingViewDirection = directionByOrder(["lobby", "persona", "friends", "limit"] as const, toolkitSubTab, tab);
     toolkitSubTab = tab;
     tkConfirmDeleteFriends = false;
     if (tab === "friends" && tkFriends.length === 0 && snapshot.connection === "ready") void loadToolkitFriends();
+    if (tab === "limit") void hydrateDailyLimit();
+    render();
+  }));
+  app.querySelector<HTMLInputElement>("[data-dl-enabled]")?.addEventListener("change", (e) => {
+    if (e.currentTarget instanceof HTMLInputElement) {
+      markSwitchToggled("[data-dl-enabled]", e.currentTarget.checked);
+      void toggleDailyLimitEnabled(e.currentTarget.checked);
+    }
+  });
+  app.querySelectorAll<HTMLElement>("[data-dl-quick-date]").forEach((el) => el.addEventListener("click", () => {
+    const targetDate = el.dataset.dlQuickDate;
+    if (!targetDate) return;
+    dlSelectedDate = targetDate;
+    render();
+  }));
+  app.querySelector<HTMLInputElement>("[data-dl-date]")?.addEventListener("change", (e) => {
+    if (e.currentTarget instanceof HTMLInputElement && e.currentTarget.value) {
+      dlSelectedDate = e.currentTarget.value;
+      render();
+    }
+  });
+  app.querySelector<HTMLInputElement>("[data-dl-max-games]")?.addEventListener("input", (e) => {
+    if (e.currentTarget instanceof HTMLInputElement) {
+      dlMaxGamesInput = e.currentTarget.value;
+    }
+  });
+  app.querySelector<HTMLInputElement>("[data-dl-max-games]")?.addEventListener("change", (e) => {
+    if (e.currentTarget instanceof HTMLInputElement) {
+      dlMaxGamesInput = e.currentTarget.value;
+      render();
+    }
+  });
+  app.querySelectorAll<HTMLElement>("[data-dl-quick-games]").forEach((el) => el.addEventListener("click", () => {
+    const val = el.dataset.dlQuickGames;
+    if (val === undefined) return;
+    dlMaxGamesInput = val;
     render();
   }));
   app.querySelector<HTMLSelectElement>("[data-tk-queue]")?.addEventListener("change", (e) => {
@@ -2260,7 +2787,10 @@ function wireEvents(): void {
     if (e.currentTarget instanceof HTMLInputElement) tkStatusMessage = e.currentTarget.value;
   });
   app.querySelector<HTMLInputElement>("[data-tk-settings-readonly]")?.addEventListener("change", (e) => {
-    if (e.currentTarget instanceof HTMLInputElement) void toggleSettingsFileReadonly(e.currentTarget.checked);
+    if (e.currentTarget instanceof HTMLInputElement) {
+      markSwitchToggled("[data-tk-settings-readonly]", e.currentTarget.checked);
+      void toggleSettingsFileReadonly(e.currentTarget.checked);
+    }
   });
   app.querySelector<HTMLInputElement>("[data-tk-friend-search]")?.addEventListener("input", (e) => {
     if (e.currentTarget instanceof HTMLInputElement) {
@@ -2288,6 +2818,7 @@ function wireEvents(): void {
   app.querySelectorAll<HTMLInputElement>("[data-as-bool]").forEach((element) => element.addEventListener("change", () => {
     const key = element.dataset.asBool as keyof AutoSelectConfig | undefined;
     if (!key) return;
+    markSwitchToggled(`[data-as-bool="${key}"]`, element.checked);
     void saveAutoSelectConfig({ ...autoSelectConfig, [key]: element.checked });
   }));
   app.querySelectorAll<HTMLSelectElement>("[data-as-select]").forEach((element) => element.addEventListener("change", () => {
@@ -2331,6 +2862,7 @@ function wireEvents(): void {
   app.querySelectorAll<HTMLInputElement>("[data-gf-bool]").forEach((element) => element.addEventListener("change", () => {
     const key = element.dataset.gfBool as keyof AutoGameflowConfig | undefined;
     if (!key) return;
+    markSwitchToggled(`[data-gf-bool="${key}"]`, element.checked);
     void saveAutoGameflowConfig({ ...autoGameflowConfig, [key]: element.checked });
   }));
   app.querySelectorAll<HTMLSelectElement>("[data-gf-select]").forEach((element) => element.addEventListener("change", () => {
@@ -2345,7 +2877,7 @@ function wireEvents(): void {
   }));
   app.querySelectorAll<HTMLElement>("[data-action]").forEach((element) => element.addEventListener("click", (event) => {
     const action = element.dataset.action;
-    if (action === "close-settings" && element.classList.contains("modal-backdrop") && event.target !== element) return;
+    if ((action === "close-settings" || action === "dl-cancel-confirm" || action === "dl-close-alert") && element.classList.contains("modal-backdrop") && event.target !== element) return;
     if (action === "apply" && selectedSkinId !== null) {
       const skin = snapshot.skins.find((candidate) => candidate.id === selectedSkinId);
       if (skin && canApplySkinImmediately(skin)) void applySkin(skin.id);
@@ -2376,6 +2908,21 @@ function wireEvents(): void {
       render();
     }
     if (action === "tk-confirm-delete-friends") void confirmDeleteSelectedFriends();
+    if (action === "dl-refresh") void refreshDailyLimitData();
+    if (action === "dl-ask-confirm") askConfirmDailyLimitPlan();
+    if (action === "dl-cancel-confirm") {
+      closeOverlayAnimated(app, ".modal-backdrop", "modal", () => {
+        dlConfirmPending = null;
+        render();
+      });
+    }
+    if (action === "dl-confirm-lock") void confirmLockDailyLimitPlan();
+    if (action === "dl-close-alert") {
+      closeOverlayAnimated(app, ".modal-backdrop", "modal", () => {
+        dlTriggeredAlert = null;
+        render();
+      });
+    }
     if (action === "news-refresh") void hydrateDashboardData(true);
     if (action === "settings") {
       currentRoute = "settings";
@@ -2388,10 +2935,14 @@ function wireEvents(): void {
       render();
     }
     if (action === "close-settings") {
-      settingsOpen = false;
-      render();
+      closeOverlayAnimated(app, ".modal-backdrop", "modal", () => {
+        settingsOpen = false;
+        render();
+      });
     }
     if (action === "clear-image-cache") void clearImageCache();
+    if (action === "check-update") void checkAppUpdate(false);
+    if (action === "install-update") void installAppUpdate();
     if (action === "clear-search") {
       searchQuery = "";
       persistCatalogState();
@@ -2416,27 +2967,23 @@ function wireEvents(): void {
       render();
     }
     if (action === "refresh-live-timers") void refreshLiveTimers();
-    if (action === "open-saved-players") {
-      savedPlayersOpen = true;
-      void hydrateSavedPlayers();
+    if (action === "open-more-data") {
+      pendingViewDirection = "forward";
+      profileMoreDataOpen = true;
       render();
     }
-    if (action === "close-saved-players") {
-      if (element.classList.contains("detail-backdrop") && event.target !== element) return;
-      savedPlayersOpen = false;
+    if (action === "close-more-data") {
+      pendingViewDirection = "back";
+      profileMoreDataOpen = false;
       render();
     }
+    if (action === "profile-load-more") void loadMoreProfileMatches();
     if (action === "close-match-detail") {
       if (element.classList.contains("detail-backdrop") && event.target !== element) return;
-      matchDetailOpen = false;
-      render();
-    }
-    if (action === "cycle-theme") {
-      themeMode = themeMode === "system" ? "light" : themeMode === "light" ? "dark" : "system";
-      persistAppPreferences();
-      broadcastAppearance();
-      render();
-      showToast(themeMode === "system" ? "已切换为自动跟随系统主题" : themeMode === "light" ? "已切换为浅色模式" : "已切换为深色模式");
+      closeOverlayAnimated(app, ".detail-backdrop:not(.hex-backdrop)", "sheet", () => {
+        matchDetailOpen = false;
+        render();
+      });
     }
     if (action === "route-assistant") {
       currentRoute = "assistant";
@@ -2467,8 +3014,10 @@ function wireEvents(): void {
     }
     if (action === "close-news-detail") {
       if (element.classList.contains("detail-backdrop") && event.target !== element) return;
-      newsDetailId = null;
-      render();
+      closeOverlayAnimated(app, ".detail-backdrop:not(.hex-backdrop)", "sheet", () => {
+        newsDetailId = null;
+        render();
+      });
     }
   }));
   app.querySelectorAll<HTMLElement>("[data-news-detail]").forEach((element) => element.addEventListener("click", () => {
@@ -2673,6 +3222,155 @@ async function runToolkitAction(
     showToast(error instanceof Error ? error.message : String(error), "error");
   } finally {
     toolkitBusy = false;
+    render();
+  }
+}
+
+function receiveDailyLimit(next: DailyLimitSnapshot): void {
+  if (!next || typeof next !== "object" || typeof next.enabled !== "boolean") return;
+  if (typeof next.revision === "number" && next.revision < dailyLimitState.revision) return;
+  dailyLimitState = next;
+  if (!dlSelectedDate || dlSelectedDate < next.today) {
+    dlSelectedDate = next.today;
+  }
+  if (!isCompanionWindow && currentRoute === "toolkit") render();
+}
+
+async function hydrateDailyLimit(): Promise<void> {
+  if (!isTauri) return;
+  try {
+    const next = await invokeCommand<DailyLimitSnapshot>("get_daily_limit_state", {});
+    receiveDailyLimit(next);
+  } catch {
+    // Non-critical initial hydration.
+  }
+}
+
+async function toggleDailyLimitEnabled(enabled: boolean): Promise<void> {
+  if (dailyLimitBusy) return;
+  if (!isTauri) {
+    if (!enabled && !dailyLimitState.canDisable) {
+      showToast("存在已锁定的限局计划，在计划日期结束前不可关闭该功能", "error");
+      render();
+      return;
+    }
+    dailyLimitState = {
+      ...dailyLimitState,
+      enabled,
+      canDisable: !enabled || dailyLimitState.plans.length === 0,
+      revision: dailyLimitState.revision + 1,
+    };
+    render();
+    showToast(enabled ? "演示：已开启每日限局功能" : "演示：已关闭每日限局功能");
+    return;
+  }
+  dailyLimitBusy = true;
+  render();
+  try {
+    receiveDailyLimit(await invokeCommand<DailyLimitSnapshot>("set_daily_limit_enabled", { enabled }));
+    showToast(enabled ? "已开启每日限局保护" : "已关闭每日限局保护");
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error), "error");
+  } finally {
+    dailyLimitBusy = false;
+    render();
+  }
+}
+
+function askConfirmDailyLimitPlan(): void {
+  if (dailyLimitBusy) return;
+  if (!dailyLimitState.enabled) {
+    showToast("请先开启每日限局保护开关", "error");
+    return;
+  }
+  const date = (dlSelectedDate || dailyLimitState.today).trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date < dailyLimitState.today) {
+    showToast("只能为今天或之后的日期设置计划", "error");
+    return;
+  }
+  const parsed = Number(dlMaxGamesInput.trim());
+  if (dlMaxGamesInput.trim() === "" || !Number.isInteger(parsed) || parsed < 0 || parsed > 99) {
+    showToast("每日最多游玩局数请输入 0–99 的整数", "error");
+    return;
+  }
+  if (dailyLimitState.plans.some((p) => p.date === date)) {
+    showToast(`${date} 的计划已锁定，当天结束前不可修改`, "error");
+    return;
+  }
+  dlConfirmPending = { date, maxGames: parsed };
+  render();
+}
+
+async function confirmLockDailyLimitPlan(): Promise<void> {
+  if (!dlConfirmPending || dailyLimitBusy) return;
+  const { date, maxGames } = dlConfirmPending;
+  if (!isTauri) {
+    if (dailyLimitState.plans.some((p) => p.date === date)) {
+      dlConfirmPending = null;
+      showToast(`${date} 的计划已锁定，当天结束前不可修改`, "error");
+      render();
+      return;
+    }
+    const plan = { date, maxGames, lockedAtMs: Date.now() };
+    const nextPlans = [...dailyLimitState.plans, plan].sort((a, b) => a.date.localeCompare(b.date));
+    const todayPlan = nextPlans.find((p) => p.date === dailyLimitState.today) ?? null;
+    dailyLimitState = {
+      ...dailyLimitState,
+      plans: nextPlans,
+      todayPlan,
+      canDisable: false,
+      canExitApp: todayPlan === null,
+      guardActive: true,
+      limitReached: todayPlan !== null && dailyLimitState.playedToday >= todayPlan.maxGames,
+      exceeded: todayPlan !== null && dailyLimitState.playedToday > todayPlan.maxGames,
+      revision: dailyLimitState.revision + 1,
+      logs: [
+        {
+          id: `demo-dl-${Date.now()}`,
+          timestampMs: Date.now(),
+          action: "锁定限局计划",
+          detail: `已锁定 ${date} 最多玩 ${maxGames} 把（当天结束前不可修改）`,
+          status: "success",
+        },
+        ...dailyLimitState.logs,
+      ],
+    };
+    dlConfirmPending = null;
+    render();
+    showToast(`演示：已锁定 ${date} 最多 ${maxGames} 把（当天结束前不可修改）`);
+    return;
+  }
+  dailyLimitBusy = true;
+  render();
+  try {
+    receiveDailyLimit(await invokeCommand<DailyLimitSnapshot>("set_daily_limit_plan", { date, maxGames }));
+    dlConfirmPending = null;
+    showToast(`已锁定 ${date} 最多玩 ${maxGames} 把，当天结束前不可修改`);
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error), "error");
+  } finally {
+    dailyLimitBusy = false;
+    render();
+  }
+}
+
+async function refreshDailyLimitData(): Promise<void> {
+  if (dailyLimitBusy) return;
+  if (!isTauri) {
+    dailyLimitState = { ...dailyLimitState, dataSynced: true, lastSyncMs: Date.now() };
+    render();
+    showToast("演示：已刷新今日游戏数据");
+    return;
+  }
+  dailyLimitBusy = true;
+  render();
+  try {
+    receiveDailyLimit(await invokeCommand<DailyLimitSnapshot>("refresh_daily_limit", {}));
+    showToast(`已读取客户端数据：今日已完成 ${dailyLimitState.playedToday} 把`);
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error), "error");
+  } finally {
+    dailyLimitBusy = false;
     render();
   }
 }
@@ -3077,7 +3775,10 @@ function receiveSnapshot(next: Snapshot): void {
 async function bootstrap(): Promise<void> {
   loadLocalPreferences();
   cleanupSystemTheme = watchSystemTheme(() => {
-    if (themeMode === "system") applyAppearance();
+    if (themeMode === "system") {
+      applyAppearance();
+      if (currentRoute === "settings") render();
+    }
   });
   const urlHeroId = Number(urlParams.get("heroId"));
   if (isCompanionWindow && Number.isInteger(urlHeroId) && urlHeroId > 0) {
@@ -3130,7 +3831,7 @@ async function bootstrap(): Promise<void> {
       const next = event.payload;
       if (!next) return;
       if (next.themeMode === "system" || next.themeMode === "dark" || next.themeMode === "light") themeMode = next.themeMode;
-      if (typeof next.accentColor === "string") accentColor = next.accentColor;
+      if (typeof next.accentColor === "string") accentColor = normalizeAccent(next.accentColor);
       if (typeof next.compactMode === "boolean") compactMode = next.compactMode;
       if (typeof next.animations === "boolean") animationsEnabled = next.animations;
       render();
@@ -3156,10 +3857,35 @@ async function bootstrap(): Promise<void> {
     cleanupAutoSelectListener = await listen<AutoSelectSnapshot>("auto-select-changed", (event: { payload: AutoSelectSnapshot }) => receiveAutoSelect(event.payload));
     cleanupAutoGameflowListener = await listen<AutoGameflowSnapshot>("auto-gameflow-changed", (event: { payload: AutoGameflowSnapshot }) => receiveAutoGameflow(event.payload));
     cleanupChampConfigListener = await listen<AutoChampConfigSnapshot>("auto-champ-config-changed", (event: { payload: AutoChampConfigSnapshot }) => receiveAutoChampConfig(event.payload));
+    cleanupDailyLimitListener = await listen<DailyLimitSnapshot>("daily-limit-changed", (event: { payload: DailyLimitSnapshot }) => receiveDailyLimit(event.payload));
+    cleanupDailyLimitTriggeredListener = await listen<DailyLimitTriggeredEvent>("daily-limit-triggered", (event: { payload: DailyLimitTriggeredEvent }) => {
+      if (event.payload?.reason) {
+        dlTriggeredAlert = event.payload;
+        showToast(event.payload.reason, "error");
+        render();
+      }
+    });
+    cleanupDailyLimitExitBlockedListener = await listen<string>("daily-limit-exit-blocked", (event: { payload: string }) => {
+      if (typeof event.payload === "string" && event.payload) {
+        showToast(event.payload, "error");
+      }
+    });
+    if (!isCompanionWindow) {
+      cleanupUpdateProgressListener = await listen<AppUpdateProgressPayload>("app-update-progress", (event) => {
+        const payload = event.payload;
+        if (!payload) return;
+        updateStatus = payload.stage;
+        updatePercent = payload.percent;
+        if (currentRoute === "settings") render();
+      });
+      void hydrateAppVersion();
+      window.setTimeout(() => { void checkAppUpdate(true); }, 4_000);
+    }
     void hydrateAutomation();
     void hydrateAutoSelect();
     void hydrateAutoGameflow();
     void hydrateAutoChampConfig();
+    void hydrateDailyLimit();
     if (isCompanionWindow) void hydrateChampionCatalog();
     cleanupListener = await listen<Snapshot>("snapshot-changed", (event: { payload: Snapshot }) => receiveSnapshot(event.payload));
     receiveSnapshot(await invokeCommand<Snapshot>("get_snapshot", {}));
@@ -3185,6 +3911,10 @@ window.addEventListener("beforeunload", () => {
   cleanupAutoSelectListener?.();
   cleanupAutoGameflowListener?.();
   cleanupChampConfigListener?.();
+  cleanupDailyLimitListener?.();
+  cleanupDailyLimitTriggeredListener?.();
+  cleanupDailyLimitExitBlockedListener?.();
+  cleanupUpdateProgressListener?.();
   cleanupAppearanceListener?.();
   cleanupCompanionNavListener?.();
   cleanupWindowResize?.();
@@ -3221,9 +3951,9 @@ app.addEventListener("scroll", () => {
 window.addEventListener("keydown", (event) => {
   if (hextech.isOpen() && event.key !== "Escape") return;
   const typing = event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement;
-  if ((event.key === "/" || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f")) && !settingsOpen) {
+  if ((event.key === "/" || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f")) && !settingsOpen && !typing) {
     event.preventDefault();
-    app.querySelector<HTMLInputElement>("[data-search]")?.focus();
+    (app.querySelector<HTMLInputElement>("[data-search]") ?? app.querySelector<HTMLInputElement>("[data-player-search]"))?.focus();
     return;
   }
   if (event.key.toLowerCase() === "r" && !event.ctrlKey && !event.metaKey && !typing && !settingsOpen) void applyRandom();
@@ -3242,7 +3972,15 @@ window.addEventListener("keydown", (event) => {
       if (hextech.closeDetail()) return;
     }
     if (matchDetailOpen) {
-      matchDetailOpen = false;
+      closeOverlayAnimated(app, ".detail-backdrop:not(.hex-backdrop)", "sheet", () => {
+        matchDetailOpen = false;
+        render();
+      });
+      return;
+    }
+    if (profileMoreDataOpen) {
+      pendingViewDirection = "back";
+      profileMoreDataOpen = false;
       render();
       return;
     }
@@ -3251,9 +3989,25 @@ window.addEventListener("keydown", (event) => {
       render();
       return;
     }
+    if (dlTriggeredAlert) {
+      closeOverlayAnimated(app, ".modal-backdrop", "modal", () => {
+        dlTriggeredAlert = null;
+        render();
+      });
+      return;
+    }
+    if (dlConfirmPending) {
+      closeOverlayAnimated(app, ".modal-backdrop", "modal", () => {
+        dlConfirmPending = null;
+        render();
+      });
+      return;
+    }
     if (settingsOpen) {
-      settingsOpen = false;
-      render();
+      closeOverlayAnimated(app, ".modal-backdrop", "modal", () => {
+        settingsOpen = false;
+        render();
+      });
     } else if (searchQuery && typing) {
       searchQuery = "";
       persistCatalogState();

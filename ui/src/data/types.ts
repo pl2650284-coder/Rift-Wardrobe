@@ -1,3 +1,16 @@
+export type ProfileModeFilter = "all" | "ranked" | "aram" | "hextech" | "other";
+
+export type ProfileRank = {
+  queue: string;
+  tier: string;
+  division: string;
+  ranked: boolean;
+  points: number;
+  winRate: number | null;
+  wins: number;
+  losses: number;
+};
+
 export type RecentGame = {
   id: string;
   gameId?: number;
@@ -6,10 +19,73 @@ export type RecentGame = {
   championShort: string;
   result: "win" | "loss" | "remake";
   mode: string;
+  queueId?: number;
+  role?: string | null;
+  champLevel?: number;
   kda: string;
+  kills: number;
+  deaths: number;
+  assists: number;
+  kdaRatio: number;
   cs: number;
+  csPerMin: number;
+  gold: number;
+  damage: number;
+  damageTaken: number;
+  damageMitigated: number;
+  totalHeal: number;
+  turretDamage: number;
+  objectiveDamage: number;
+  physicalDamage: number;
+  magicDamage: number;
+  trueDamage: number;
+  visionScore: number;
+  wardsPlaced: number;
+  wardsKilled: number;
+  controlWards: number;
+  ccTime: number;
+  doubleKills: number;
+  tripleKills: number;
+  quadraKills: number;
+  pentaKills: number;
+  largestMultiKill: number;
+  largestKillingSpree: number;
+  firstBlood: boolean;
+  items: number[];
+  trinket: number;
+  spell1Id: number;
+  spell2Id: number;
+  perkPrimaryId: number;
+  perkSubStyle: number;
+  augments: number[];
   duration: string;
+  durationSeconds: number;
   playedAt: string;
+  playedAtMs: number;
+};
+
+export type ProfileChampionStat = {
+  championId?: number;
+  name: string;
+  role: string;
+  games: number;
+  wins: number;
+  winRate: number;
+  avgKda: number;
+  avgKills: number;
+  avgDeaths: number;
+  avgAssists: number;
+  avgDamage: number;
+  avgCsPerMin: number;
+  avgGold: number;
+  color: string;
+};
+
+export type ProfileRoleStat = {
+  name: string;
+  games: number;
+  share: number;
+  winRate: number;
 };
 
 export type ProfileSummary = {
@@ -22,22 +98,25 @@ export type ProfileSummary = {
     avatarLabel: string;
     avatarUrl: string | null;
   };
-  rank: {
-    queue: string;
-    tier: string;
-    division: string;
-    ranked: boolean;
-    points: number;
-    winRate: number | null;
-    wins: number;
-    losses: number;
-  } | null;
+  rank: ProfileRank | null;
+  ranks: ProfileRank[];
   recentGames: RecentGame[];
   matchHistoryAvailable: boolean;
   matchCount: number;
   recentWinRate: number | null;
   recentWinRateSampleSize: number;
+  avgKda: number | null;
+  avgKills: number;
+  avgDeaths: number;
+  avgAssists: number;
+  avgCsPerMin: number | null;
+  avgDamage: number | null;
+  avgGold: number | null;
+  streak: number;
+  score: number | null;
   preferredRole: { name: string; share: number; sampleSize: number } | null;
+  roleBreakdown: ProfileRoleStat[];
+  mastery: ChampionMasteryItem[];
   assets: {
     championsOwned: number | null;
     championsTotal: number | null;
@@ -53,7 +132,8 @@ export type ProfileSummary = {
     averageWinRate: number | null;
     averageKda: number | null;
   };
-  topChampions: Array<{ championId?: number; name: string; role: string; games: number; winRate: number; color: string }>;
+  topChampions: ProfileChampionStat[];
+  championBreakdown: ProfileChampionStat[];
   source: "client" | "demo";
   updatedAtMs: number;
   warnings: string[];
@@ -205,6 +285,8 @@ export type PlayerMatchSummary = {
   result: "win" | "loss" | "remake";
   mode: string;
   queueId: number;
+  role?: string | null;
+  champLevel?: number;
   kills: number;
   deaths: number;
   assists: number;
@@ -214,6 +296,12 @@ export type PlayerMatchSummary = {
   durationSeconds: number;
   playedAtMs: number;
   items: number[];
+  trinket?: number;
+  spell1Id?: number;
+  spell2Id?: number;
+  largestMultiKill?: number;
+  firstBlood?: boolean;
+  augments?: number[];
 };
 
 export type PlayerRecentStats = {
@@ -248,20 +336,50 @@ export type MatchParticipant = {
   teamId: number;
   championId: number;
   championName: string;
+  champLevel?: number;
   kills: number;
   deaths: number;
   assists: number;
   cs: number;
   gold: number;
+  goldSpent?: number;
   damage: number;
+  physicalDamage?: number;
+  magicDamage?: number;
+  trueDamage?: number;
   damageTaken: number;
+  damageMitigated?: number;
+  totalHeal?: number;
+  turretDamage?: number;
+  objectiveDamage?: number;
   visionScore: number;
+  wardsPlaced?: number;
+  wardsKilled?: number;
+  controlWards?: number;
+  ccTime?: number;
+  doubleKills?: number;
+  tripleKills?: number;
+  quadraKills?: number;
+  pentaKills?: number;
+  largestMultiKill?: number;
+  largestKillingSpree?: number;
+  largestCrit?: number;
+  firstBlood?: boolean;
   win: boolean;
   items: number[];
+  trinket?: number;
   spell1Id: number;
   spell2Id: number;
+  perkPrimaryId?: number;
+  perkSubStyle?: number;
+  augments?: number[];
   role: string | null;
   isSelf: boolean;
+  killParticipation?: number;
+  damageShare?: number;
+  score?: number;
+  mvp?: boolean;
+  svp?: boolean;
 };
 
 export type MatchDetailTeam = {
@@ -272,6 +390,18 @@ export type MatchDetailTeam = {
   assists: number;
   totalDamage: number;
   totalGold: number;
+  towerKills?: number;
+  inhibitorKills?: number;
+  dragonKills?: number;
+  baronKills?: number;
+  riftHeraldKills?: number;
+  hordeKills?: number;
+  firstBlood?: boolean;
+  firstTower?: boolean;
+  firstDragon?: boolean;
+  firstBaron?: boolean;
+  firstInhibitor?: boolean;
+  bans?: number[];
   players: MatchParticipant[];
 };
 
@@ -279,9 +409,51 @@ export type MatchDetail = {
   gameId: number;
   mode: string;
   queueId: number;
+  mapId?: number;
+  gameVersion?: string;
+  endedInSurrender?: boolean;
+  endedInEarlySurrender?: boolean;
   durationSeconds: number;
   playedAtMs: number;
   teams: MatchDetailTeam[];
+};
+
+export type TimelinePoint = {
+  minute: number;
+  blueGold: number;
+  redGold: number;
+  goldDiff: number;
+  blueKills: number;
+  redKills: number;
+};
+
+export type TimelineKeyEvent = {
+  timestampMs: number;
+  minute: number;
+  kind: string;
+  teamId: number;
+  title: string;
+  detail: string;
+};
+
+export type MatchTimeline = {
+  gameId: number;
+  frames: TimelinePoint[];
+  events: TimelineKeyEvent[];
+  peakBlueLead: number;
+  peakRedLead: number;
+};
+
+export type GameAssetEntry = {
+  name: string;
+  iconPath: string;
+};
+
+export type GameAssetMaps = {
+  items: Record<string, GameAssetEntry>;
+  spells: Record<string, GameAssetEntry>;
+  perks: Record<string, GameAssetEntry>;
+  augments: Record<string, GameAssetEntry>;
 };
 
 export type OngoingMatchChip = {
@@ -464,4 +636,45 @@ export type SettingsFileStatus = {
   found: boolean;
   readonly: boolean;
   path: string | null;
+};
+
+export type DailyLimitPlan = {
+  date: string;
+  maxGames: number;
+  lockedAtMs: number;
+};
+
+export type DailyLimitLog = {
+  id: string;
+  timestampMs: number;
+  action: string;
+  detail: string;
+  status: "success" | "pending" | "error";
+};
+
+export type DailyLimitSnapshot = {
+  enabled: boolean;
+  today: string;
+  todayPlan: DailyLimitPlan | null;
+  plans: DailyLimitPlan[];
+  canDisable: boolean;
+  canExitApp: boolean;
+  guardActive: boolean;
+  playedToday: number;
+  inActiveGame: boolean;
+  limitReached: boolean;
+  exceeded: boolean;
+  dataSynced: boolean;
+  summonerName: string | null;
+  lastSyncMs: number | null;
+  lastKillMs: number | null;
+  revision: number;
+  logs: DailyLimitLog[];
+};
+
+export type DailyLimitTriggeredEvent = {
+  date: string;
+  playedToday: number;
+  maxGames: number;
+  reason: string;
 };

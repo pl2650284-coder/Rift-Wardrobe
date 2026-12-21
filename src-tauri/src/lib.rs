@@ -2,6 +2,7 @@ mod auto_champ_config;
 mod auto_gameflow;
 mod auto_select;
 mod automation;
+mod daily_limit;
 mod db;
 mod discovery;
 mod game_assets;
@@ -22,13 +23,14 @@ use auto_champ_config::{AutoChampConfigSnapshot, ChampionPresetEntry};
 use auto_gameflow::{AutoGameflowConfig, AutoGameflowSnapshot};
 use auto_select::{AutoSelectConfig, AutoSelectSnapshot};
 use automation::AutomationSnapshot;
+use daily_limit::DailyLimitSnapshot;
 use db::{EncounteredGame, SavedPlayer};
 use live_client::LiveGameTimerSnapshot;
-use match_history::{MatchDetail, PlayerDetail, SummonerOverview};
+use match_history::{GameAssetMaps, MatchDetail, MatchTimeline, PlayerDetail, SummonerOverview};
 use models::{AppSnapshot, ApplyResult};
 use official_data::NewsDataSnapshot;
 use ongoing_game::OngoingGameSnapshot;
-use profile::PlayerProfile;
+use profile::{PlayerProfile, ProfileMatch};
 use runtime::{RuntimeState, RuntimeStatus};
 use toolkit::{ClaimRewardsResult, FriendItem, SettingsFileStatus};
 use tauri::{
@@ -55,6 +57,15 @@ async fn set_auto_accept(app: tauri::AppHandle, state: State<'_, RuntimeState>, 
 #[tauri::command]
 async fn get_profile(state: State<'_, RuntimeState>) -> Result<PlayerProfile, String> {
     state.profile().await
+}
+
+#[tauri::command]
+async fn get_profile_matches(
+    state: State<'_, RuntimeState>,
+    beg_index: usize,
+    end_index: usize,
+) -> Result<Vec<ProfileMatch>, String> {
+    state.get_profile_matches(beg_index, end_index).await
 }
 
 #[tauri::command]
@@ -217,7 +228,12 @@ fn show_main_window_cmd(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn set_companion_pin(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
+fn set_companion_pin(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    state.set_companion_always_on_top(enabled);
     let window = app
         .get_webview_window("companion")
         .ok_or_else(|| "找不到选人小窗".to_string())?;
@@ -368,6 +384,19 @@ async fn get_match_detail(
     game_id: u64,
 ) -> Result<MatchDetail, String> {
     state.get_match_detail(game_id).await
+}
+
+#[tauri::command]
+async fn get_match_timeline(
+    state: State<'_, RuntimeState>,
+    game_id: u64,
+) -> Result<MatchTimeline, String> {
+    state.get_match_timeline(game_id).await
+}
+
+#[tauri::command]
+async fn get_game_asset_maps(state: State<'_, RuntimeState>) -> Result<GameAssetMaps, String> {
+    state.get_game_asset_maps().await
 }
 
 #[tauri::command]
@@ -637,8 +666,155 @@ async fn toolkit_set_settings_readonly(
 }
 
 #[tauri::command]
+async fn get_daily_limit_state(
+    state: State<'_, RuntimeState>,
+) -> Result<DailyLimitSnapshot, String> {
+    Ok(state.daily_limit_snapshot().await)
+}
+
+#[tauri::command]
+async fn set_daily_limit_enabled(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+    enabled: bool,
+) -> Result<DailyLimitSnapshot, String> {
+    state.set_daily_limit_enabled(&app, enabled).await
+}
+
+#[tauri::command]
+async fn set_daily_limit_plan(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+    date: String,
+    max_games: u32,
+) -> Result<DailyLimitSnapshot, String> {
+    state.set_daily_limit_plan(&app, date, max_games).await
+}
+
+#[tauri::command]
+async fn refresh_daily_limit(
+    app: tauri::AppHandle,
+    state: State<'_, RuntimeState>,
+) -> Result<DailyLimitSnapshot, String> {
+    state.refresh_daily_limit(&app).await
+}
+
+#[tauri::command]
 fn get_launch_at_startup() -> Result<bool, String> {
     startup_enabled()
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppUpdateInfo {
+    current_version: String,
+    available: bool,
+    version: Option<String>,
+    body: Option<String>,
+    date: Option<String>,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppUpdateProgress {
+    stage: &'static str,
+    downloaded: u64,
+    total: Option<u64>,
+    percent: Option<u8>,
+}
+
+#[tauri::command]
+fn get_app_version(app: tauri::AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+#[tauri::command]
+async fn check_app_update(app: tauri::AppHandle) -> Result<AppUpdateInfo, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let current_version = app.package_info().version.to_string();
+    let updater = app
+        .updater()
+        .map_err(|error| format!("初始化更新器失败：{error}"))?;
+    let update = updater
+        .check()
+        .await
+        .map_err(|error| format!("检查更新失败：{error}"))?;
+    match update {
+        Some(item) => Ok(AppUpdateInfo {
+            current_version,
+            available: true,
+            version: Some(item.version.clone()),
+            body: item.body.clone(),
+            date: item.date.map(|d| d.to_string()),
+        }),
+        None => Ok(AppUpdateInfo {
+            current_version,
+            available: false,
+            version: None,
+            body: None,
+            date: None,
+        }),
+    }
+}
+
+#[tauri::command]
+async fn install_app_update(app: tauri::AppHandle) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tauri_plugin_updater::UpdaterExt;
+
+    let updater = app
+        .updater()
+        .map_err(|error| format!("初始化更新器失败：{error}"))?;
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|error| format!("获取更新包失败：{error}"))?
+    else {
+        return Err("当前已是最新版本".to_string());
+    };
+
+    let downloaded = AtomicU64::new(0);
+    let progress_app = app.clone();
+    let finish_app = app.clone();
+
+    update
+        .download_and_install(
+            move |chunk_length, content_length| {
+                let next = downloaded.fetch_add(chunk_length as u64, Ordering::Relaxed)
+                    + chunk_length as u64;
+                let percent = content_length.and_then(|total| {
+                    if total == 0 {
+                        None
+                    } else {
+                        Some(((next.saturating_mul(100)) / total).min(100) as u8)
+                    }
+                });
+                let _ = progress_app.emit(
+                    "app-update-progress",
+                    AppUpdateProgress {
+                        stage: "downloading",
+                        downloaded: next,
+                        total: content_length,
+                        percent,
+                    },
+                );
+            },
+            move || {
+                let _ = finish_app.emit(
+                    "app-update-progress",
+                    AppUpdateProgress {
+                        stage: "installing",
+                        downloaded: 0,
+                        total: None,
+                        percent: Some(100),
+                    },
+                );
+            },
+        )
+        .await
+        .map_err(|error| format!("下载或覆盖安装失败：{error}"))?;
+
+    app.restart();
 }
 
 #[tauri::command]
@@ -727,19 +903,27 @@ fn tray_icon() -> tauri::image::Image<'static> {
     tauri::image::Image::new_owned(rgba, 16, 16)
 }
 
+pub fn run_daily_limit_guard(config_path: std::path::PathBuf) {
+    daily_limit::run_headless_guard(config_path);
+}
+
 pub fn run() {
+    let _main_instance_mutex = daily_limit::acquire_main_app_mutex();
     tauri::Builder::default()
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_denylist(&["companion"])
                 .build(),
         )
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(RuntimeState::new())
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             get_automation_state,
             set_auto_accept,
             get_profile,
+            get_profile_matches,
+            get_game_asset_maps,
             get_news_data,
             get_hextech_ranking,
             get_hextech_detail,
@@ -772,6 +956,7 @@ pub fn run() {
             search_player,
             get_player_detail,
             get_match_detail,
+            get_match_timeline,
             get_ongoing_game,
             send_champ_select_chat,
             get_auto_select_state,
@@ -803,8 +988,15 @@ pub fn run() {
             toolkit_delete_friends,
             toolkit_get_settings_readonly,
             toolkit_set_settings_readonly,
+            get_daily_limit_state,
+            set_daily_limit_enabled,
+            set_daily_limit_plan,
+            refresh_daily_limit,
             get_launch_at_startup,
             set_launch_at_startup,
+            get_app_version,
+            check_app_update,
+            install_app_update,
         ])
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
@@ -819,6 +1011,9 @@ pub fn run() {
                 .map_err(std::io::Error::other)?;
             app.state::<RuntimeState>()
                 .configure_auto_champ_config(config_dir.join("auto_champ_config.json"))
+                .map_err(std::io::Error::other)?;
+            app.state::<RuntimeState>()
+                .configure_daily_limit(config_dir.join("daily_limit.json"))
                 .map_err(std::io::Error::other)?;
             app.state::<RuntimeState>()
                 .configure_database(config_dir.join("xiayin.db"))
@@ -850,7 +1045,17 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show_main_window(app),
                     "companion" => runtime::show_companion_window(app, true, None, None),
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        if app.state::<RuntimeState>().is_exit_locked() {
+                            show_main_window(app);
+                            let _ = app.emit(
+                                "daily-limit-exit-blocked",
+                                "今日限局计划生效中，当天结束前不可通过托盘退出应用；即使强制关闭，后台系统守护仍会阻止超限游玩",
+                            );
+                        } else {
+                            app.exit(0);
+                        }
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {

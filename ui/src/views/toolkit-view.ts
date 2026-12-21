@@ -1,6 +1,6 @@
-import type { FriendItem, RuntimeStatus, SettingsFileStatus } from "../data/types";
+import type { DailyLimitSnapshot, FriendItem, RuntimeStatus, SettingsFileStatus } from "../data/types";
 
-export type ToolkitSubTab = "lobby" | "persona" | "friends";
+export type ToolkitSubTab = "lobby" | "persona" | "friends" | "limit";
 
 export type ToolkitViewProps = {
   isTauri: boolean;
@@ -24,6 +24,10 @@ export type ToolkitViewProps = {
   friendQuery: string;
   selectedFriendIds: Set<string>;
   confirmDeleteFriends: boolean;
+  dailyLimit: DailyLimitSnapshot;
+  dailyLimitBusy: boolean;
+  dailyLimitDate: string;
+  dailyLimitMaxGames: string;
   escape: (value: string) => string;
 };
 
@@ -58,6 +62,34 @@ const AVAILABILITY_OPTIONS = [
   { id: "mobile", label: "手机在线" },
 ] as const;
 
+const DAILY_LIMIT_PRESETS = [0, 1, 2, 3, 5] as const;
+
+function addDaysToYmd(ymd: string, delta: number): string {
+  const parts = ymd.split("-").map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return ymd;
+  const date = new Date(parts[0], parts[1] - 1, parts[2] + delta);
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function formatPlanDateBadge(date: string, today: string): string {
+  if (date === today) return "今天";
+  if (date === addDaysToYmd(today, 1)) return "明天";
+  if (date === addDaysToYmd(today, 2)) return "后天";
+  return "计划中";
+}
+
+function formatShortTime(timestampMs: number): string {
+  const d = new Date(timestampMs);
+  if (Number.isNaN(d.getTime())) return "--:--:--";
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
 export function renderToolkitView(props: ToolkitViewProps): string {
   const {
     isTauri,
@@ -80,6 +112,10 @@ export function renderToolkitView(props: ToolkitViewProps): string {
     friendQuery,
     selectedFriendIds,
     confirmDeleteFriends,
+    dailyLimit,
+    dailyLimitBusy,
+    dailyLimitDate,
+    dailyLimitMaxGames,
     escape,
   } = props;
 
@@ -92,13 +128,174 @@ export function renderToolkitView(props: ToolkitViewProps): string {
         ? "WebSocket 实时"
         : "轮询回退";
 
+  const limitTabBadge = dailyLimit.enabled && dailyLimit.todayPlan
+    ? ` (${dailyLimit.playedToday}/${dailyLimit.todayPlan.maxGames})`
+    : "";
+
   const nav = `<div class="auto-top-bar">
     <div class="mp-seg" role="tablist" aria-label="工具箱分类">
       <button class="${subTab === "lobby" ? "is-active" : ""}" data-tk-tab="lobby">快捷与房间</button>
       <button class="${subTab === "persona" ? "is-active" : ""}" data-tk-tab="persona">资料与状态</button>
       <button class="${subTab === "friends" ? "is-active" : ""}" data-tk-tab="friends">好友清理${friends.length ? ` (${friends.length})` : ""}</button>
+      <button class="${subTab === "limit" ? "is-active" : ""}" data-tk-tab="limit">每日限局${limitTabBadge}</button>
     </div>
   </div>`;
+
+  if (subTab === "limit") {
+    const today = dailyLimit.today;
+    const tomorrow = addDaysToYmd(today, 1);
+    const dayAfter = addDaysToYmd(today, 2);
+    const selectedDate = dailyLimitDate || today;
+    const lockedForSelected = dailyLimit.plans.find((p) => p.date === selectedDate) ?? null;
+    const toggleDisabled = dailyLimitBusy || (dailyLimit.enabled && !dailyLimit.canDisable);
+    const parsedMax = Number(dailyLimitMaxGames);
+    const validMax = dailyLimitMaxGames.trim() !== "" && Number.isInteger(parsedMax) && parsedMax >= 0 && parsedMax <= 99;
+    const canSubmitPlan = dailyLimit.enabled && !dailyLimitBusy && !lockedForSelected && selectedDate >= today && validMax;
+
+    let statusBadgeText = "功能未开启";
+    let statusBadgeClass = "dl-badge";
+    if (dailyLimit.enabled) {
+      if (!dailyLimit.todayPlan) {
+        statusBadgeText = "今日未设上限";
+        statusBadgeClass = "dl-badge";
+      } else if (!connected && isTauri) {
+        statusBadgeText = "等待连接客户端";
+        statusBadgeClass = "dl-badge dl-badge--warn";
+      } else if (!dailyLimit.dataSynced && isTauri) {
+        statusBadgeText = "同步战绩中";
+        statusBadgeClass = "dl-badge dl-badge--warn";
+      } else if (dailyLimit.exceeded) {
+        statusBadgeText = "已超限 · 正在终止进程";
+        statusBadgeClass = "dl-badge dl-badge--danger";
+      } else if (dailyLimit.limitReached) {
+        statusBadgeText = "已达上限 · 将终止进程";
+        statusBadgeClass = "dl-badge dl-badge--danger";
+      } else {
+        const remaining = Math.max(0, dailyLimit.todayPlan.maxGames - dailyLimit.playedToday);
+        statusBadgeText = `今日剩余 ${remaining} 把`;
+        statusBadgeClass = "dl-badge dl-badge--ok";
+      }
+    }
+
+    const playedText = !connected && isTauri
+      ? "未连接客户端"
+      : !dailyLimit.dataSynced && isTauri
+        ? "等待同步…"
+        : `${dailyLimit.playedToday} 把${dailyLimit.inActiveGame ? "（对局进行中）" : ""}`;
+
+    const todayLimitText = dailyLimit.todayPlan
+      ? `${dailyLimit.todayPlan.maxGames} 把${dailyLimit.todayPlan.maxGames === 0 ? "（今日禁玩）" : ""}`
+      : "未设置";
+
+    return `<div class="auto-page">
+      ${nav}
+      <section class="settings-layout">
+        <div class="settings-column">
+          <article class="settings-panel">
+            <header class="panel-heading dl-panel-head">
+              <div><h2>每日限局保护</h2></div>
+              <span class="${statusBadgeClass}">${escape(statusBadgeText)}</span>
+            </header>
+            <div class="preference-content">
+              <label class="preference-row">
+                <span><strong>启用每日限局功能</strong></span>
+                <input class="switch-input" type="checkbox" data-dl-enabled ${dailyLimit.enabled ? "checked" : ""} ${toggleDisabled ? "disabled" : ""} />
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+              <div class="preference-row preference-row--static">
+                <span><strong>今日日期</strong></span>
+                <span class="toolkit-status-val num">${escape(today)}</span>
+              </div>
+              <div class="preference-row preference-row--static">
+                <span><strong>今日已玩 / 规定上限</strong></span>
+                <span class="toolkit-status-val num">${escape(playedText)} / ${escape(todayLimitText)}</span>
+              </div>
+              <div class="preference-row preference-row--static">
+                <span><strong>防关闭绕过守护</strong></span>
+                <span class="toolkit-status-val">${dailyLimit.guardActive ? (!dailyLimit.canExitApp ? "守护运行中 · 今日禁退出" : "已就绪 · 到期生效") : "未启用"}</span>
+              </div>
+              <div class="preference-row preference-row--button">
+                <span><strong>同步游戏数据</strong></span>
+                <button class="secondary-button" data-action="dl-refresh" ${(!connected && isTauri) || dailyLimitBusy ? "disabled" : ""}>刷新数据</button>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <div class="settings-column">
+          <article class="settings-panel">
+            <header class="panel-heading"><div><h2>设置每日限局计划</h2></div></header>
+            <div class="preference-content">
+              <div class="preference-row preference-row--static">
+                <span><strong>快捷选择日期</strong></span>
+                <div class="tk-inline">
+                  <button class="secondary-button ${selectedDate === today ? "dl-chip-active" : ""}" data-dl-quick-date="${escape(today)}">今天</button>
+                  <button class="secondary-button ${selectedDate === tomorrow ? "dl-chip-active" : ""}" data-dl-quick-date="${escape(tomorrow)}">明天</button>
+                  <button class="secondary-button ${selectedDate === dayAfter ? "dl-chip-active" : ""}" data-dl-quick-date="${escape(dayAfter)}">后天</button>
+                </div>
+              </div>
+              <div class="preference-row preference-row--static">
+                <span><strong>计划日期</strong></span>
+                <input class="player-note-input tk-med-input num" type="date" min="${escape(today)}" value="${escape(selectedDate)}" data-dl-date aria-label="选择计划日期" />
+              </div>
+              <div class="preference-row preference-row--static">
+                <span><strong>当日最多游玩局数</strong></span>
+                <div class="tk-inline">
+                  <input class="player-note-input tk-short-input num" type="number" min="0" max="99" step="1" value="${escape(dailyLimitMaxGames)}" data-dl-max-games aria-label="当日最多游玩局数" />
+                  <span class="dl-unit">把</span>
+                </div>
+              </div>
+              <div class="preference-row preference-row--static">
+                <span><strong>常用局数</strong></span>
+                <div class="tk-inline">
+                  ${DAILY_LIMIT_PRESETS.map((n) => `<button class="secondary-button ${dailyLimitMaxGames === String(n) ? "dl-chip-active" : ""}" data-dl-quick-games="${n}">${n === 0 ? "0 把(禁玩)" : `${n} 把`}</button>`).join("")}
+                </div>
+              </div>
+              <div class="dl-submit-bar">
+                <button class="primary-button" data-action="dl-ask-confirm" ${canSubmitPlan ? "" : "disabled"}>确定</button>
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section class="settings-layout dl-bottom-grid">
+        <article class="settings-panel">
+          <header class="panel-heading"><div><h2>已锁定计划 (${dailyLimit.plans.length})</h2></div></header>
+          <div class="auto-log-wrap">
+            ${dailyLimit.plans.length
+              ? `<div class="dl-plan-list">${dailyLimit.plans.map((plan) => {
+                  const badge = formatPlanDateBadge(plan.date, today);
+                  const isToday = plan.date === today;
+                  return `<div class="dl-plan-row ${isToday ? "is-today" : ""}">
+                    <div class="dl-plan-main">
+                      <strong class="num">${escape(plan.date)}</strong>
+                      <span class="dl-plan-tag ${isToday ? "is-today" : ""}">${escape(badge)}</span>
+                    </div>
+                    <span class="dl-plan-quota num">最多 ${plan.maxGames} 把${plan.maxGames === 0 ? "（禁玩）" : ""}</span>
+                    <span class="dl-plan-lock">已锁定 · 当天结束前不可修改</span>
+                  </div>`;
+                }).join("")}</div>`
+              : `<div class="auto-log-empty">暂无已锁定的限局计划</div>`}
+          </div>
+        </article>
+
+        <article class="settings-panel">
+          <header class="panel-heading"><div><h2>执行记录 (${dailyLimit.logs.length})</h2></div></header>
+          <div class="auto-log-wrap">
+            ${dailyLimit.logs.length
+              ? `<div class="auto-log-list">${dailyLimit.logs.slice(0, 12).map((log) => `<div class="auto-log-row">
+                  <span class="auto-log-time num">${escape(formatShortTime(log.timestampMs))}</span>
+                  <strong class="auto-log-action">${escape(log.action)}</strong>
+                  <span class="auto-log-detail">${escape(log.detail)}</span>
+                  <em class="log-status log-status--${log.status}">${log.status === "success" ? "生效" : log.status === "pending" ? "等待" : "拦截"}</em>
+                </div>`).join("")}</div>`
+              : `<div class="auto-log-empty">暂无限局执行记录</div>`}
+          </div>
+        </article>
+      </section>
+    </div>`;
+  }
 
   if (subTab === "persona") {
     return `<div class="auto-page">

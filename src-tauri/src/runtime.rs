@@ -5,15 +5,16 @@ use crate::{
     auto_gameflow::{AutoGameflow, AutoGameflowConfig, AutoGameflowSnapshot},
     auto_select::{AutoSelect, AutoSelectConfig, AutoSelectSnapshot},
     automation::{AutoAccept, AutomationSnapshot},
+    daily_limit::{DailyLimit, DailyLimitSnapshot},
     db::{Database, EncounteredGame, SavedPlayer},
     discovery,
     lcu::LcuClient,
     lcu_ws::{self, LcuEvent},
     live_client::{self, LiveGameTimerSnapshot},
-    match_history::{MatchDetail, PlayerDetail, SummonerOverview},
+    match_history::{GameAssetMaps, MatchDetail, MatchTimeline, PlayerDetail, SummonerOverview},
     models::{AppSnapshot, ApplyResult},
     ongoing_game::{self, OngoingGameSnapshot},
-    profile::PlayerProfile,
+    profile::{PlayerProfile, ProfileMatch},
     toolkit::{ClaimRewardsResult, FriendItem, SettingsFileStatus},
 };
 use rand::seq::SliceRandom;
@@ -50,7 +51,10 @@ pub struct RuntimeState {
     auto_select: Mutex<AutoSelect>,
     auto_gameflow: Mutex<AutoGameflow>,
     auto_champ_config: Mutex<AutoChampConfig>,
+    daily_limit: Mutex<DailyLimit>,
+    daily_limit_exit_locked: AtomicBool,
     auto_popup_companion: AtomicBool,
+    companion_always_on_top: AtomicBool,
     connection_epoch: AtomicU64,
     session_epoch: AtomicU64,
     low_priority_reads: Arc<Semaphore>,
@@ -73,7 +77,10 @@ impl RuntimeState {
             auto_select: Mutex::new(AutoSelect::default()),
             auto_gameflow: Mutex::new(AutoGameflow::default()),
             auto_champ_config: Mutex::new(AutoChampConfig::default()),
+            daily_limit: Mutex::new(DailyLimit::default()),
+            daily_limit_exit_locked: AtomicBool::new(false),
             auto_popup_companion: AtomicBool::new(true),
+            companion_always_on_top: AtomicBool::new(true),
             connection_epoch: AtomicU64::new(0),
             session_epoch: AtomicU64::new(0),
             low_priority_reads: Arc::new(Semaphore::new(2)),
@@ -253,6 +260,44 @@ impl RuntimeState {
         client.get_match_detail(game_id).await
     }
 
+    pub async fn get_match_timeline(&self, game_id: u64) -> Result<MatchTimeline, String> {
+        let client = self
+            .client()
+            .await
+            .ok_or_else(|| "CLIENT_DISCONNECTED: 请先启动并登录英雄联盟客户端".to_string())?;
+        let _permit = self.acquire_low_priority_read().await?;
+        client.get_match_timeline(game_id).await
+    }
+
+    pub async fn get_game_asset_maps(&self) -> Result<GameAssetMaps, String> {
+        let client = self
+            .client()
+            .await
+            .ok_or_else(|| "CLIENT_DISCONNECTED: 请先启动并登录英雄联盟客户端".to_string())?;
+        let _permit = self.acquire_low_priority_read().await?;
+        client.get_game_asset_maps().await
+    }
+
+    pub async fn get_profile_matches(
+        &self,
+        beg_index: usize,
+        end_index: usize,
+    ) -> Result<Vec<ProfileMatch>, String> {
+        let _permit = self.acquire_low_priority_read().await?;
+        let epoch = self.connection_epoch.load(Ordering::Relaxed);
+        let client = self
+            .client()
+            .await
+            .ok_or_else(|| "CLIENT_DISCONNECTED: 请先启动并登录英雄联盟客户端".to_string())?;
+        let matches = client.get_profile_matches(beg_index, end_index).await?;
+        if self.connection_epoch.load(Ordering::Relaxed) != epoch
+            || !self.client().await.is_some_and(|current| Arc::ptr_eq(&client, &current))
+        {
+            return Err("CLIENT_DISCONNECTED: 客户端连接已变化，请重新读取".to_string());
+        }
+        Ok(matches)
+    }
+
     pub async fn get_ongoing_game(&self) -> Result<OngoingGameSnapshot, String> {
         let client = self
             .client()
@@ -305,6 +350,14 @@ impl RuntimeState {
         self.auto_popup_companion.store(enabled, Ordering::Relaxed);
     }
 
+    pub fn companion_always_on_top(&self) -> bool {
+        self.companion_always_on_top.load(Ordering::Relaxed)
+    }
+
+    pub fn set_companion_always_on_top(&self, enabled: bool) {
+        self.companion_always_on_top.store(enabled, Ordering::Relaxed);
+    }
+
     pub async fn snapshot(&self) -> AppSnapshot {
         self.snapshot.read().await.clone()
     }
@@ -331,6 +384,73 @@ impl RuntimeState {
         let mut engine = self.auto_champ_config.try_lock().map_err(|_| "英雄配置正在使用")?;
         *engine = AutoChampConfig::load(path);
         Ok(())
+    }
+
+    pub fn configure_daily_limit(&self, path: PathBuf) -> Result<(), String> {
+        let mut engine = self.daily_limit.try_lock().map_err(|_| "每日限局设置正在使用")?;
+        let mut loaded = DailyLimit::load(path);
+        let exit_locked = !loaded.can_exit_app();
+        *engine = loaded;
+        self.daily_limit_exit_locked.store(exit_locked, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn is_exit_locked(&self) -> bool {
+        self.daily_limit_exit_locked.load(Ordering::Relaxed)
+    }
+
+    pub async fn daily_limit_snapshot(&self) -> DailyLimitSnapshot {
+        let mut engine = self.daily_limit.lock().await;
+        let snap = engine.snapshot();
+        self.daily_limit_exit_locked.store(!snap.can_exit_app, Ordering::Relaxed);
+        snap
+    }
+
+    pub async fn set_daily_limit_enabled(
+        &self,
+        app: &AppHandle,
+        enabled: bool,
+    ) -> Result<DailyLimitSnapshot, String> {
+        let mut engine = self.daily_limit.lock().await;
+        let snap = engine.set_enabled(enabled)?;
+        self.daily_limit_exit_locked.store(!snap.can_exit_app, Ordering::Relaxed);
+        drop(engine);
+        let _ = app.emit("daily-limit-changed", &snap);
+        self.ws_wake.notify_one();
+        Ok(snap)
+    }
+
+    pub async fn set_daily_limit_plan(
+        &self,
+        app: &AppHandle,
+        date: String,
+        max_games: u32,
+    ) -> Result<DailyLimitSnapshot, String> {
+        let mut engine = self.daily_limit.lock().await;
+        let snap = engine.set_plan(date, max_games)?;
+        self.daily_limit_exit_locked.store(!snap.can_exit_app, Ordering::Relaxed);
+        drop(engine);
+        let _ = app.emit("daily-limit-changed", &snap);
+        self.ws_wake.notify_one();
+        Ok(snap)
+    }
+
+    pub async fn refresh_daily_limit(
+        &self,
+        app: &AppHandle,
+    ) -> Result<DailyLimitSnapshot, String> {
+        let client = self
+            .client()
+            .await
+            .ok_or_else(|| "CLIENT_DISCONNECTED: 请先启动并登录英雄联盟客户端".to_string())?;
+        let _permit = self.acquire_low_priority_read().await?;
+        let mut engine = self.daily_limit.lock().await;
+        let snap = engine.refresh_from_client(&client).await?;
+        self.daily_limit_exit_locked.store(!snap.can_exit_app, Ordering::Relaxed);
+        drop(engine);
+        let _ = app.emit("daily-limit-changed", &snap);
+        self.ws_wake.notify_one();
+        Ok(snap)
     }
 
     pub async fn auto_champ_config_snapshot(&self) -> AutoChampConfigSnapshot {
@@ -678,13 +798,34 @@ impl RuntimeState {
     }
 
     async fn process_automation(&self, app: &AppHandle, client: &LcuClient, phase: &str) {
-        let mut automation = self.automation.lock().await;
-        let before = automation.snapshot().revision;
-        automation.tick(client, phase).await;
-        let next = automation.snapshot();
-        drop(automation);
-        if next.revision != before {
-            let _ = app.emit("automation-changed", &next);
+        let (daily_changed, daily_triggered, daily_snap, quota_blocking) = {
+            let mut limit = self.daily_limit.lock().await;
+            let (changed, triggered) = limit.tick(client, phase).await;
+            let blocking = limit.is_quota_blocking();
+            let exit_locked = !limit.can_exit_app();
+            self.daily_limit_exit_locked.store(exit_locked, Ordering::Relaxed);
+            let snap = (changed || triggered.is_some()).then(|| limit.snapshot());
+            (changed, triggered, snap, blocking)
+        };
+        if let Some(snap) = daily_snap {
+            if daily_changed || daily_triggered.is_some() {
+                let _ = app.emit("daily-limit-changed", &snap);
+            }
+        }
+        if let Some(event) = daily_triggered {
+            let _ = app.emit("daily-limit-triggered", &event);
+            return;
+        }
+
+        if !quota_blocking {
+            let mut automation = self.automation.lock().await;
+            let before = automation.snapshot().revision;
+            automation.tick(client, phase).await;
+            let next = automation.snapshot();
+            drop(automation);
+            if next.revision != before {
+                let _ = app.emit("automation-changed", &next);
+            }
         }
 
         let mut auto_select = self.auto_select.lock().await;
@@ -694,11 +835,13 @@ impl RuntimeState {
             let _ = app.emit("auto-select-changed", &snap);
         }
 
-        let mut auto_gameflow = self.auto_gameflow.lock().await;
-        if auto_gameflow.tick(client, phase).await {
-            let snap = auto_gameflow.snapshot();
-            drop(auto_gameflow);
-            let _ = app.emit("auto-gameflow-changed", &snap);
+        if !quota_blocking {
+            let mut auto_gameflow = self.auto_gameflow.lock().await;
+            if auto_gameflow.tick(client, phase).await {
+                let snap = auto_gameflow.snapshot();
+                drop(auto_gameflow);
+                let _ = app.emit("auto-gameflow-changed", &snap);
+            }
         }
 
         let current_snap = self.snapshot.read().await.clone();
@@ -759,6 +902,7 @@ impl RuntimeState {
             None => {
                 self.image_cache.write().await.clear();
                 self.automation.lock().await.reset_offer();
+                self.daily_limit.lock().await.on_disconnect();
             }
         }
     }
@@ -841,7 +985,7 @@ impl RuntimeState {
             .ok_or_else(|| "尚未连接到英雄联盟客户端".to_string())?;
         let data_url = client.get_image_data_url(path).await?;
         let mut cache = self.image_cache.write().await;
-        if cache.len() >= 24 {
+        if cache.len() >= 512 {
             cache.clear();
         }
         cache.insert(path.to_string(), data_url.clone());
@@ -936,6 +1080,7 @@ async fn publish_snapshot(app: &AppHandle, state: &RuntimeState, mut next: AppSn
         return;
     }
     let was_active = current.active;
+    let prev_context_id = current.context_id.clone();
     let phase_changed = current.phase != next.phase;
     let context_changed = current.context_id != next.context_id;
     next.revision = current.revision.saturating_add(1);
@@ -949,12 +1094,48 @@ async fn publish_snapshot(app: &AppHandle, state: &RuntimeState, mut next: AppSn
     }
 
     let _ = app.emit("snapshot-changed", &next);
-    if next.active && !was_active {
+    if should_auto_popup_companion(
+        was_active,
+        next.active,
+        prev_context_id.as_deref(),
+        next.context_id.as_deref(),
+    ) {
         if state.auto_popup_companion() {
             show_companion_window(app, false, Some("skin"), None);
         }
     } else if !next.active && was_active {
         hide_companion_window(app);
+    }
+}
+
+fn session_fingerprint_from_context(context_id: Option<&str>) -> Option<&str> {
+    let raw = context_id?.trim();
+    let prefix = raw.split(':').next()?.trim();
+    if prefix.is_empty() {
+        None
+    } else {
+        Some(prefix)
+    }
+}
+
+fn should_auto_popup_companion(
+    was_active: bool,
+    is_active: bool,
+    prev_context_id: Option<&str>,
+    next_context_id: Option<&str>,
+) -> bool {
+    if !is_active {
+        return false;
+    }
+    if !was_active {
+        return true;
+    }
+    match (
+        session_fingerprint_from_context(prev_context_id),
+        session_fingerprint_from_context(next_context_id),
+    ) {
+        (Some(prev), Some(next)) => prev != next,
+        _ => false,
     }
 }
 
@@ -971,9 +1152,8 @@ pub fn show_companion_window(
     tab: Option<&str>,
     hero_id: Option<u32>,
 ) {
-    if let Some(window) = app.get_webview_window("companion") {
-        position_companion_near_client(&window);
-        if tab.is_some() || hero_id.is_some() {
+    if tab.is_some() || hero_id.is_some() {
+        if let Some(window) = app.get_webview_window("companion") {
             let _ = window.emit(
                 "companion-navigate",
                 CompanionNavigatePayload {
@@ -982,30 +1162,142 @@ pub fn show_companion_window(
                 },
             );
         }
-        let _ = window.show();
-        if focus {
-            let _ = window.set_focus();
-        }
     }
+
+    let always_on_top = app
+        .try_state::<RuntimeState>()
+        .map(|s| s.companion_always_on_top())
+        .unwrap_or(true);
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = app_handle.get_webview_window("companion") {
+            let _ = window.unminimize();
+            position_companion_near_client(&window);
+            let _ = window.set_always_on_top(always_on_top);
+            let _ = window.show();
+            bring_companion_to_front(&window, always_on_top, focus);
+            if focus {
+                let _ = window.set_focus();
+            }
+        }
+    });
 }
 
 pub fn hide_companion_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("companion") {
-        let _ = window.hide();
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = app_handle.get_webview_window("companion") {
+            let _ = window.hide();
+        }
+    });
+}
+
+#[cfg(windows)]
+fn bring_companion_to_front(window: &tauri::WebviewWindow, always_on_top: bool, focus: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW,
+    };
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let z = if always_on_top {
+        HWND_TOPMOST
+    } else {
+        HWND_TOP
+    };
+    let flags = if focus {
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
+    } else {
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE
+    };
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(z), 0, 0, 0, 0, flags);
     }
+}
+
+#[cfg(not(windows))]
+fn bring_companion_to_front(_window: &tauri::WebviewWindow, _always_on_top: bool, _focus: bool) {}
+
+#[cfg(windows)]
+fn find_visible_league_client_rect() -> Option<windows::Win32::Foundation::RECT> {
+    use windows::{
+        core::BOOL,
+        Win32::{
+            Foundation::{HWND, LPARAM, RECT},
+            UI::WindowsAndMessaging::{
+                EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextW, IsIconic,
+                IsWindowVisible,
+            },
+        },
+    };
+
+    struct SearchState {
+        best_rect: Option<RECT>,
+        best_area: i64,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+
+        let mut class_buf = [0u16; 64];
+        let class_len = GetClassNameW(hwnd, &mut class_buf);
+        let class_name = if class_len > 0 {
+            String::from_utf16_lossy(&class_buf[..class_len as usize])
+        } else {
+            String::new()
+        };
+
+        let mut matched = class_name.eq_ignore_ascii_case("RCLIENT");
+        if !matched {
+            let mut title_buf = [0u16; 128];
+            let title_len = GetWindowTextW(hwnd, &mut title_buf);
+            if title_len > 0 {
+                let title = String::from_utf16_lossy(&title_buf[..title_len as usize]);
+                matched = title == "League of Legends" || title == "英雄联盟";
+            }
+        }
+
+        if matched {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_ok() {
+                let w = (rect.right - rect.left) as i64;
+                let h = (rect.bottom - rect.top) as i64;
+                if w >= 400 && h >= 300 {
+                    let area = w * h;
+                    let state = &mut *(lparam.0 as *mut SearchState);
+                    if area > state.best_area {
+                        state.best_area = area;
+                        state.best_rect = Some(rect);
+                    }
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut state = SearchState {
+        best_rect: None,
+        best_area: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM((&mut state as *mut SearchState) as isize));
+    }
+    state.best_rect
 }
 
 #[cfg(windows)]
 fn position_companion_near_client(window: &tauri::WebviewWindow) {
-    use windows::{
-        core::PCWSTR,
-        Win32::{
-            Foundation::RECT,
-            UI::WindowsAndMessaging::{
-                FindWindowW, GetWindowRect, IsWindowVisible, SetWindowPos, SystemParametersInfoW,
-                SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-            },
+    use windows::Win32::{
+        Foundation::RECT,
+        UI::WindowsAndMessaging::{
+            GetSystemMetrics, GetWindowRect, SetWindowPos, SystemParametersInfoW,
+            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+            SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
         },
     };
 
@@ -1019,7 +1311,7 @@ fn position_companion_near_client(window: &tauri::WebviewWindow) {
     let comp_w = (comp_rect.right - comp_rect.left).max(360);
     let comp_h = (comp_rect.bottom - comp_rect.top).max(520);
 
-    let mut work = RECT {
+    let mut primary_work = RECT {
         left: 0,
         top: 0,
         right: 1920,
@@ -1029,53 +1321,56 @@ fn position_companion_near_client(window: &tauri::WebviewWindow) {
         let _ = SystemParametersInfoW(
             SPI_GETWORKAREA,
             0,
-            Some((&mut work as *mut RECT).cast()),
+            Some((&mut primary_work as *mut RECT).cast()),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         );
     }
 
-    let rclient_class: Vec<u16> = "RCLIENT\0".encode_utf16().collect();
-    let lol_title: Vec<u16> = "League of Legends\0".encode_utf16().collect();
-    let client_hwnd = unsafe {
-        FindWindowW(PCWSTR(rclient_class.as_ptr()), PCWSTR::null())
-            .ok()
-            .filter(|h| !h.is_invalid() && IsWindowVisible(*h).as_bool())
-            .or_else(|| {
-                FindWindowW(PCWSTR::null(), PCWSTR(lol_title.as_ptr()))
-                    .ok()
-                    .filter(|h| !h.is_invalid() && IsWindowVisible(*h).as_bool())
-            })
-    };
-
+    let mut bounds = primary_work;
     let gap = 12;
     let (mut x, mut y) = (
-        work.right - comp_w - 18,
-        work.top + ((work.bottom - work.top - comp_h) / 2).max(16),
+        bounds.right - comp_w - 18,
+        bounds.top + ((bounds.bottom - bounds.top - comp_h) / 2).max(16),
     );
 
-    if let Some(client_hwnd) = client_hwnd {
-        let mut client_rect = RECT::default();
-        if unsafe { GetWindowRect(client_hwnd, &mut client_rect) }.is_ok() {
-            let client_w = client_rect.right - client_rect.left;
-            if client_w >= 400 {
-                let right_x = client_rect.right + gap;
-                let left_x = client_rect.left - comp_w - gap;
-                if right_x + comp_w <= work.right {
-                    x = right_x;
-                } else if left_x >= work.left {
-                    x = left_x;
-                } else {
-                    x = work.right - comp_w - 14;
-                }
-                y = client_rect.top;
+    if let Some(client_rect) = find_visible_league_client_rect() {
+        let client_cx = (client_rect.left + client_rect.right) / 2;
+        let client_cy = (client_rect.top + client_rect.bottom) / 2;
+        let on_primary = client_cx >= primary_work.left
+            && client_cx <= primary_work.right
+            && client_cy >= primary_work.top
+            && client_cy <= primary_work.bottom;
+        if !on_primary {
+            let v_left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+            let v_top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+            let v_w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+            let v_h = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+            if v_w > 0 && v_h > 0 {
+                bounds = RECT {
+                    left: v_left,
+                    top: v_top,
+                    right: v_left + v_w,
+                    bottom: v_top + v_h,
+                };
             }
         }
+
+        let right_x = client_rect.right + gap;
+        let left_x = client_rect.left - comp_w - gap;
+        if right_x + comp_w <= bounds.right {
+            x = right_x;
+        } else if left_x >= bounds.left {
+            x = left_x;
+        } else {
+            x = bounds.right - comp_w - 14;
+        }
+        y = client_rect.top;
     }
 
-    let max_x = (work.right - comp_w).max(work.left);
-    let max_y = (work.bottom - comp_h).max(work.top);
-    x = x.clamp(work.left, max_x);
-    y = y.clamp(work.top, max_y);
+    let max_x = (bounds.right - comp_w).max(bounds.left);
+    let max_y = (bounds.bottom - comp_h).max(bounds.top);
+    x = x.clamp(bounds.left, max_x);
+    y = y.clamp(bounds.top, max_y);
 
     unsafe {
         let _ = SetWindowPos(
@@ -1117,5 +1412,33 @@ mod tests {
         state.reconnect().await;
 
         assert!(state.snapshot().await.same_content(&failed));
+    }
+
+    #[test]
+    fn auto_popup_triggers_on_entry_and_new_session_but_not_same_session_champ_change() {
+        assert!(should_auto_popup_companion(
+            false,
+            true,
+            None,
+            Some("sess-a:67"),
+        ));
+        assert!(!should_auto_popup_companion(
+            true,
+            true,
+            Some("sess-a:67"),
+            Some("sess-a:145"),
+        ));
+        assert!(should_auto_popup_companion(
+            true,
+            true,
+            Some("sess-a:67"),
+            Some("sess-b:67"),
+        ));
+        assert!(!should_auto_popup_companion(
+            true,
+            false,
+            Some("sess-a:67"),
+            None,
+        ));
     }
 }

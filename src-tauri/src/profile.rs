@@ -10,10 +10,21 @@ const CURRENT_SUMMONER: &str = "/lol-summoner/v1/current-summoner";
 pub struct PlayerProfile {
     pub summoner: ProfileSummoner,
     pub rank: Option<ProfileRank>,
+    pub ranks: Vec<ProfileRank>,
     pub matches: Option<Vec<ProfileMatch>>,
+    pub mastery: Vec<ProfileMasteryItem>,
     pub assets: ProfileAssets,
     pub warnings: Vec<String>,
     pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileMasteryItem {
+    pub champion_id: u64,
+    pub champion_name: String,
+    pub level: u64,
+    pub points: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -49,11 +60,42 @@ pub struct ProfileMatch {
     pub champion: String,
     pub result: String,
     pub mode: String,
+    pub queue_id: u64,
     pub role: Option<String>,
+    pub champ_level: u64,
     pub kills: u64,
     pub deaths: u64,
     pub assists: u64,
     pub cs: u64,
+    pub gold: u64,
+    pub damage: u64,
+    pub damage_taken: u64,
+    pub damage_mitigated: u64,
+    pub total_heal: u64,
+    pub turret_damage: u64,
+    pub objective_damage: u64,
+    pub physical_damage: u64,
+    pub magic_damage: u64,
+    pub true_damage: u64,
+    pub vision_score: u64,
+    pub wards_placed: u64,
+    pub wards_killed: u64,
+    pub control_wards: u64,
+    pub cc_time: u64,
+    pub double_kills: u64,
+    pub triple_kills: u64,
+    pub quadra_kills: u64,
+    pub penta_kills: u64,
+    pub largest_multi_kill: u64,
+    pub largest_killing_spree: u64,
+    pub first_blood: bool,
+    pub items: Vec<u64>,
+    pub trinket: u64,
+    pub spell1_id: u64,
+    pub spell2_id: u64,
+    pub perk_primary_id: u64,
+    pub perk_sub_style: u64,
+    pub augments: Vec<u64>,
     pub duration_seconds: u64,
     pub played_at_ms: u64,
 }
@@ -71,6 +113,7 @@ pub struct ProfileAssets {
 struct ProfileResponses {
     ranked: Option<Value>,
     history: Option<Value>,
+    mastery: Option<Value>,
     champions: Option<Value>,
     owned_champions: Option<Value>,
     skins: Option<Value>,
@@ -86,10 +129,12 @@ impl LcuClient {
         let (puuid, summoner_id) = identity(&summoner)?;
         let history_endpoint =
             format!("/lol-match-history/v1/products/lol/{puuid}/matches?begIndex=0&endIndex=19");
+        let mastery_endpoint = format!("/lol-champion-mastery/v1/{puuid}/champion-mastery");
         let skins_endpoint = format!("/lol-champions/v1/inventories/{summoner_id}/skins-minimal");
-        let (ranked, history, champions, owned_champions, skins, queues, region) = tokio::join!(
+        let (ranked, history, mastery, champions, owned_champions, skins, queues, region) = tokio::join!(
             self.profile_json("/lol-ranked/v1/current-ranked-stats"),
             self.profile_json(&history_endpoint),
+            self.profile_json(&mastery_endpoint),
             self.profile_json("/lol-game-data/assets/v1/champion-summary.json"),
             self.profile_json("/lol-champions/v1/owned-champions-minimal"),
             self.profile_json(&skins_endpoint),
@@ -111,6 +156,7 @@ impl LcuClient {
             ProfileResponses {
                 ranked: ranked.ok(),
                 history: history.ok(),
+                mastery: mastery.ok(),
                 champions: champions.ok(),
                 owned_champions: owned_champions.ok(),
                 skins: skins.ok(),
@@ -118,6 +164,45 @@ impl LcuClient {
                 region: region.ok(),
             },
         )
+    }
+
+    pub async fn get_profile_matches(
+        &self,
+        beg_index: usize,
+        end_index: usize,
+    ) -> Result<Vec<ProfileMatch>, String> {
+        let summoner = self.profile_json(CURRENT_SUMMONER).await.map_err(|_| {
+            "SUMMONER_UNAVAILABLE: 无法读取召唤师信息，请确认客户端已登录".to_string()
+        })?;
+        let (puuid, _) = identity(&summoner)?;
+        let clamped_end = end_index.min(beg_index.saturating_add(39));
+        let history_endpoint = format!(
+            "/lol-match-history/v1/products/lol/{puuid}/matches?begIndex={beg_index}&endIndex={clamped_end}"
+        );
+        let (history, champions, queues) = tokio::join!(
+            self.profile_json(&history_endpoint),
+            self.profile_json("/lol-game-data/assets/v1/champion-summary.json"),
+            self.profile_json("/lol-game-queues/v1/queues"),
+        );
+        let history = history.map_err(|_| "暂时无法读取更多对局记录".to_string())?;
+        let champions_val = champions.ok();
+        let queues_val = queues.ok();
+        let champion_names: HashMap<u64, &str> = champions_val
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|champion| Some((number(champion, "id")?, text(champion, "name")?)))
+            .collect();
+        let queue_map: HashMap<u64, &str> = queues_val
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|queue| Some((number(queue, "id")?, text(queue, "name")?)))
+            .collect();
+        let games = history_games(&history).map(Vec::as_slice).unwrap_or(&[]);
+        Ok(normalize_matches(games, &summoner, &champion_names, &queue_map, 40))
     }
 }
 
@@ -139,6 +224,11 @@ fn normalize_profile(
 ) -> Result<PlayerProfile, String> {
     identity(summoner)?;
     let mut warnings = Vec::new();
+    let ranks = responses
+        .ranked
+        .as_ref()
+        .map(normalize_ranks)
+        .unwrap_or_default();
     let rank = responses.ranked.as_ref().and_then(normalize_rank);
     if rank.is_none() {
         warnings.push("排位信息暂时无法读取".to_string());
@@ -163,10 +253,11 @@ fn normalize_profile(
         .history
         .as_ref()
         .and_then(history_games)
-        .map(|games| normalize_matches(games, summoner, &champion_names, &queues));
+        .map(|games| normalize_matches(games, summoner, &champion_names, &queues, 20));
     if matches.is_none() {
         warnings.push("对局记录暂时无法读取".to_string());
     }
+    let mastery = normalize_mastery(responses.mastery.as_ref(), &champion_names);
     let champions_owned = owned_champions.map(|values| count_ids(values, permanently_owned));
     let champions_total = champions.map(|values| count_ids(values, |_| true));
     if champions_owned.is_none() || champions_total.is_none() {
@@ -205,7 +296,9 @@ fn normalize_profile(
                 .map(|id| format!("/lol-game-data/assets/v1/profile-icons/{id}.jpg")),
         },
         rank,
+        ranks,
         matches,
+        mastery,
         assets: ProfileAssets {
             champions_owned,
             champions_total,
@@ -215,6 +308,101 @@ fn normalize_profile(
         warnings,
         updated_at_ms: now_ms(),
     })
+}
+
+fn build_profile_rank(kind: &str, queue: &Value) -> ProfileRank {
+    let wins = number(queue, "wins").unwrap_or_default();
+    let losses = number(queue, "losses").unwrap_or_default();
+    let tier = text(queue, "tier").unwrap_or("NONE");
+    let division = if matches!(
+        tier,
+        "MASTER" | "GRANDMASTER" | "CHALLENGER" | "NONE" | "UNRANKED"
+    ) {
+        ""
+    } else {
+        text(queue, "division").unwrap_or_default()
+    };
+    ProfileRank {
+        queue: match kind {
+            "RANKED_FLEX_SR" => "灵活排位",
+            "CHERRY" => "斗魂竞技场",
+            _ => "单双排",
+        }
+        .to_string(),
+        tier: match tier {
+            "IRON" => "黑铁",
+            "BRONZE" => "青铜",
+            "SILVER" => "白银",
+            "GOLD" => "黄金",
+            "PLATINUM" => "铂金",
+            "EMERALD" => "翡翠",
+            "DIAMOND" => "钻石",
+            "MASTER" => "超凡大师",
+            "GRANDMASTER" => "傲世宗师",
+            "CHALLENGER" => "最强王者",
+            "NONE" | "UNRANKED" => "未定级",
+            _ => tier,
+        }
+        .to_string(),
+        division: division.to_string(),
+        ranked: is_ranked(queue),
+        points: number(queue, "leaguePoints").unwrap_or_default(),
+        wins,
+        losses,
+        win_rate: (wins + losses > 0)
+            .then(|| ((wins as f64 / (wins + losses) as f64) * 100.0).round() as u64),
+    }
+}
+
+fn normalize_ranks(ranked: &Value) -> Vec<ProfileRank> {
+    let queue_types = ["RANKED_SOLO_5x5", "RANKED_FLEX_SR", "CHERRY"];
+    let mut out = Vec::new();
+    for kind in queue_types {
+        let queue = ranked
+            .get("queueMap")
+            .and_then(|queues| queues.get(kind))
+            .filter(|queue| queue.is_object())
+            .or_else(|| {
+                ranked
+                    .get("queues")?
+                    .as_array()?
+                    .iter()
+                    .find(|queue| text(queue, "queueType") == Some(kind))
+            });
+        let Some(queue) = queue else { continue };
+        let built = build_profile_rank(kind, queue);
+        if kind == "CHERRY" && !built.ranked && built.wins + built.losses == 0 {
+            continue;
+        }
+        out.push(built);
+    }
+    out
+}
+
+fn normalize_mastery(
+    value: Option<&Value>,
+    champion_names: &HashMap<u64, &str>,
+) -> Vec<ProfileMasteryItem> {
+    let mut items: Vec<ProfileMasteryItem> = value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let champion_id = number(item, "championId").filter(|id| *id > 0)?;
+            Some(ProfileMasteryItem {
+                champion_id,
+                champion_name: champion_names
+                    .get(&champion_id)
+                    .map(|name| (*name).to_string())
+                    .unwrap_or_else(|| format!("英雄 {champion_id}")),
+                level: number(item, "championLevel").unwrap_or_default(),
+                points: number(item, "championPoints").unwrap_or_default(),
+            })
+        })
+        .collect();
+    items.sort_by_key(|m| std::cmp::Reverse(m.points));
+    items.truncate(20);
+    items
 }
 
 fn normalize_rank(ranked: &Value) -> Option<ProfileRank> {
@@ -246,47 +434,7 @@ fn normalize_rank(ranked: &Value) -> Option<ProfileRank> {
                 || ranked.get("queues").is_some_and(Value::is_array))
             .then_some(("RANKED_SOLO_5x5", &Value::Null))
         })?;
-    let wins = number(queue, "wins").unwrap_or_default();
-    let losses = number(queue, "losses").unwrap_or_default();
-    let tier = text(queue, "tier").unwrap_or("NONE");
-    let division = if matches!(
-        tier,
-        "MASTER" | "GRANDMASTER" | "CHALLENGER" | "NONE" | "UNRANKED"
-    ) {
-        ""
-    } else {
-        text(queue, "division").unwrap_or_default()
-    };
-    Some(ProfileRank {
-        queue: if kind == "RANKED_FLEX_SR" {
-            "灵活排位"
-        } else {
-            "单双排"
-        }
-        .to_string(),
-        tier: match tier {
-            "IRON" => "黑铁",
-            "BRONZE" => "青铜",
-            "SILVER" => "白银",
-            "GOLD" => "黄金",
-            "PLATINUM" => "铂金",
-            "EMERALD" => "翡翠",
-            "DIAMOND" => "钻石",
-            "MASTER" => "超凡大师",
-            "GRANDMASTER" => "傲世宗师",
-            "CHALLENGER" => "最强王者",
-            "NONE" | "UNRANKED" => "未定级",
-            _ => tier,
-        }
-        .to_string(),
-        division: division.to_string(),
-        ranked: is_ranked(queue),
-        points: number(queue, "leaguePoints").unwrap_or_default(),
-        wins,
-        losses,
-        win_rate: (wins + losses > 0)
-            .then(|| ((wins as f64 / (wins + losses) as f64) * 100.0).round() as u64),
-    })
+    Some(build_profile_rank(kind, queue))
 }
 
 fn is_ranked(queue: &Value) -> bool {
@@ -305,6 +453,7 @@ fn normalize_matches(
     summoner: &Value,
     champion_names: &HashMap<u64, &str>,
     queues: &HashMap<u64, &str>,
+    limit: usize,
 ) -> Vec<ProfileMatch> {
     let mut seen = HashSet::new();
     let mut matches: Vec<ProfileMatch> = games
@@ -343,6 +492,7 @@ fn normalize_matches(
             } else {
                 "loss"
             };
+            let queue_id = number(game, "queueId").unwrap_or_default();
             let mode = number(game, "queueId")
                 .and_then(|id| queues.get(&id).copied())
                 .or_else(|| match text(game, "gameMode") {
@@ -354,6 +504,15 @@ fn normalize_matches(
                     None => None,
                 })
                 .unwrap_or("未知模式");
+            let items: Vec<u64> = (0..=5)
+                .map(|idx| number(stats, &format!("item{idx}")).unwrap_or_default())
+                .filter(|id| *id > 0)
+                .collect();
+            let trinket = number(stats, "item6").unwrap_or_default();
+            let augments: Vec<u64> = (1..=6)
+                .map(|idx| number(stats, &format!("playerAugment{idx}")).unwrap_or_default())
+                .filter(|id| *id > 0)
+                .collect();
             Some(ProfileMatch {
                 id,
                 game_id,
@@ -364,19 +523,50 @@ fn normalize_matches(
                     .unwrap_or_else(|| format!("英雄 {champion_id}")),
                 result: result.to_string(),
                 mode: mode.to_string(),
+                queue_id,
                 role: match_role(game, participant).map(str::to_string),
+                champ_level: number(stats, "champLevel").unwrap_or_default(),
                 kills: number(stats, "kills").unwrap_or_default(),
                 deaths: number(stats, "deaths").unwrap_or_default(),
                 assists: number(stats, "assists").unwrap_or_default(),
                 cs: number(stats, "totalMinionsKilled").unwrap_or_default()
                     + number(stats, "neutralMinionsKilled").unwrap_or_default(),
+                gold: number(stats, "goldEarned").unwrap_or_default(),
+                damage: number(stats, "totalDamageDealtToChampions").unwrap_or_default(),
+                damage_taken: number(stats, "totalDamageTaken").unwrap_or_default(),
+                damage_mitigated: number(stats, "damageSelfMitigated").unwrap_or_default(),
+                total_heal: number(stats, "totalHeal").unwrap_or_default(),
+                turret_damage: number(stats, "damageDealtToTurrets").unwrap_or_default(),
+                objective_damage: number(stats, "damageDealtToObjectives").unwrap_or_default(),
+                physical_damage: number(stats, "physicalDamageDealtToChampions").unwrap_or_default(),
+                magic_damage: number(stats, "magicDamageDealtToChampions").unwrap_or_default(),
+                true_damage: number(stats, "trueDamageDealtToChampions").unwrap_or_default(),
+                vision_score: number(stats, "visionScore").unwrap_or_default(),
+                wards_placed: number(stats, "wardsPlaced").unwrap_or_default(),
+                wards_killed: number(stats, "wardsKilled").unwrap_or_default(),
+                control_wards: number(stats, "visionWardsBoughtInGame").unwrap_or_default(),
+                cc_time: number(stats, "timeCCingOthers").unwrap_or_default(),
+                double_kills: number(stats, "doubleKills").unwrap_or_default(),
+                triple_kills: number(stats, "tripleKills").unwrap_or_default(),
+                quadra_kills: number(stats, "quadraKills").unwrap_or_default(),
+                penta_kills: number(stats, "pentaKills").unwrap_or_default(),
+                largest_multi_kill: number(stats, "largestMultiKill").unwrap_or_default(),
+                largest_killing_spree: number(stats, "largestKillingSpree").unwrap_or_default(),
+                first_blood: flag(stats, "firstBloodKill"),
+                items,
+                trinket,
+                spell1_id: number(participant, "spell1Id").unwrap_or_default(),
+                spell2_id: number(participant, "spell2Id").unwrap_or_default(),
+                perk_primary_id: number(stats, "perk0").unwrap_or_default(),
+                perk_sub_style: number(stats, "perkSubStyle").unwrap_or_default(),
+                augments,
                 duration_seconds: duration,
                 played_at_ms,
             })
         })
         .collect();
     matches.sort_by_key(|game| std::cmp::Reverse(game.played_at_ms));
-    matches.truncate(20);
+    matches.truncate(limit);
     matches
 }
 
@@ -618,7 +808,7 @@ mod tests {
         let games = vec![game(1, 1000), game(2, 2000), game(2, 2000)];
         let names = HashMap::from([(67, "薇恩")]);
         let queues = HashMap::from([(420, "排位赛 单排/双排")]);
-        let matches = normalize_matches(&games, &summoner(), &names, &queues);
+        let matches = normalize_matches(&games, &summoner(), &names, &queues, 20);
         assert_eq!(matches.len(), 2);
         assert_eq!(matches[0].id, "HN1:2");
         assert_eq!(matches[0].champion, "薇恩");
@@ -628,7 +818,7 @@ mod tests {
         assert_eq!(matches[0].mode, "排位赛 单排/双排");
         let mut other_account = summoner();
         other_account["puuid"] = json!("other-account");
-        assert!(normalize_matches(&games, &other_account, &names, &queues).is_empty());
+        assert!(normalize_matches(&games, &other_account, &names, &queues, 20).is_empty());
     }
 
     #[test]
@@ -645,6 +835,7 @@ mod tests {
             &summoner(),
             &HashMap::new(),
             &HashMap::new(),
+            20,
         );
         assert_eq!(matches[0].result, "remake");
         assert_eq!(matches[1].role, None);
@@ -675,7 +866,7 @@ mod tests {
         let server = thread::spawn(move || {
             let mut requests = Vec::new();
             let mut account_reads = 0;
-            for _ in 0..9 {
+            for _ in 0..10 {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
                     .set_read_timeout(Some(std::time::Duration::from_secs(3)))
@@ -714,6 +905,7 @@ mod tests {
                         json!([{ "id": 67, "ownership": { "owned": true } }])
                     }
                     "/lol-champions/v1/inventories/42/skins-minimal" => json!([]),
+                    "/lol-champion-mastery/v1/account-a/champion-mastery" => json!([]),
                     "/lol-game-queues/v1/queues" => json!([]),
                     "/riotclient/region-locale" => json!({ "region": "TENCENT" }),
                     path if path

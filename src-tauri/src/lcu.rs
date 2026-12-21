@@ -217,12 +217,64 @@ impl LcuClient {
         }
     }
 
+    async fn optional_champ_select_session(&self) -> Result<Option<Value>, LcuError> {
+        match self
+            .request_json_with_timeout(
+                Method::GET,
+                CHAMP_SELECT_SESSION_ENDPOINT,
+                None,
+                Duration::from_millis(2500),
+            )
+            .await
+        {
+            Ok(Value::Null) => Ok(None),
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.is_not_found() => Ok(None),
+            Err(LcuError::Http { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn best_effort_json(&self, endpoint: &str) -> Option<Value> {
+        match self
+            .request_json_with_timeout(Method::GET, endpoint, None, Duration::from_millis(1800))
+            .await
+        {
+            Ok(Value::Null) | Err(_) => None,
+            Ok(value) => Some(value),
+        }
+    }
+
     pub fn credentials(&self) -> Credentials {
         self.credentials.clone()
     }
 
     pub async fn restart_ux(&self) -> Result<(), LcuError> {
         self.request_json(Method::POST, "/riotclient/kill-and-restart-ux", None)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn kill_ux(&self) -> Result<(), LcuError> {
+        self.request_json(Method::POST, "/riotclient/kill-ux", None)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn quit_client(&self) -> Result<(), LcuError> {
+        self.request_json(Method::POST, "/process-control/v1/process/quit", None)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn cancel_matchmaking(&self) -> Result<(), LcuError> {
+        self.request_json(Method::DELETE, "/lol-lobby/v2/lobby/matchmaking/search", None)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn decline_ready_check(&self) -> Result<(), LcuError> {
+        self.request_json(Method::POST, "/lol-matchmaking/v1/ready-check/decline", Some(&json!({})))
             .await
             .map(|_| ())
     }
@@ -618,14 +670,14 @@ impl LcuClient {
             return Ok(AppSnapshot::inactive(phase));
         }
 
-        let (session, carousel, selector, pickable, my_selection) = tokio::try_join!(
-            self.optional_json(CHAMP_SELECT_SESSION_ENDPOINT),
-            self.optional_json(SKIN_CAROUSEL_ENDPOINT),
-            self.optional_json(SKIN_SELECTOR_INFO_ENDPOINT),
-            self.optional_json(PICKABLE_SKIN_IDS_ENDPOINT),
-            self.optional_json(MY_SELECTION_ENDPOINT),
-        )?;
-        let Some(session) = session else {
+        let (session, carousel, selector, pickable, my_selection) = tokio::join!(
+            self.optional_champ_select_session(),
+            self.best_effort_json(SKIN_CAROUSEL_ENDPOINT),
+            self.best_effort_json(SKIN_SELECTOR_INFO_ENDPOINT),
+            self.best_effort_json(PICKABLE_SKIN_IDS_ENDPOINT),
+            self.best_effort_json(MY_SELECTION_ENDPOINT),
+        );
+        let Some(session) = session? else {
             return Ok(AppSnapshot::inactive(phase));
         };
 
@@ -974,12 +1026,7 @@ fn normalize_snapshot(
                 .filter_map(id_value)
                 .collect::<std::collections::HashSet<_>>(),
         ),
-        Some(_) => {
-            return Err(LcuError::Protocol(
-                "pickable skin IDs were not an array".to_string(),
-            ))
-        }
-        None => None,
+        _ => None,
     };
     let mut skins = BTreeMap::new();
     if let Some(Value::Array(values)) = carousel {
@@ -1355,5 +1402,25 @@ mod tests {
         assert_eq!(bench.champions[0], BenchChampion { champion_id: 22, swappable: true });
         assert_eq!(bench.champions[1], BenchChampion { champion_id: 81, swappable: false });
         assert_eq!(bench.champions[2], BenchChampion { champion_id: 103, swappable: false });
+    }
+
+    #[test]
+    fn normalize_snapshot_survives_null_or_missing_skin_endpoints() {
+        let snapshot = normalize_snapshot(
+            "ChampSelect".to_string(),
+            &json!({
+                "gameId": "game-2",
+                "localPlayerCellId": 1,
+                "myTeam": [{ "cellId": 1, "championId": 67 }]
+            }),
+            None,
+            None,
+            Some(&Value::Null),
+            None,
+        )
+        .expect("snapshot should remain active even when skin endpoints degrade");
+        assert!(snapshot.active);
+        assert_eq!(snapshot.champion_id, Some(67));
+        assert!(snapshot.skins.is_empty());
     }
 }

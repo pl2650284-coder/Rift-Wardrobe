@@ -1,0 +1,63 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-tauri:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend tests
+        run: npm test
+
+      - name: Generate app icons
+        run: npm run icons:generate
+
+      - name: Build and publish Tauri Release (with Updater latest.json)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "峡印 v__VERSION__"
+          releaseBody: |
+            ## 峡印 v__VERSION__
+
+            支持 **应用内一键覆盖更新**（设置 → 版本与更新）与下载下方 `*-setup.exe` 直接覆盖安装，所有本地配置、战绩标记与限局计划自动保留。
+
+            ### 本次更新
+            - **应用内自动覆盖更新**：接入 `tauri-plugin-updater`，支持启动静默检查、下载进度展示与一键覆盖重启升级。
+            - **每日限局保护**：支持设定今日及未来日期的对局上限、二次锁定确认，并配备后台独立守护与系统计划任务防绕过机制（到期自动清理）。
+            - **生涯战绩深度升级**：新增「详细生涯数据」二级页、宽屏 3 标签 10 人对局详情（含经济差走势图与关键事件时间轴）及全局标题栏玩家检索。
+            - **Flexoki 全套主题与自定义主色**：支持浅色/深色与 9 套预设色板及自定义主色推导。
+            - **transitions.dev 动效系统与桌面质感**：新增侧栏与分段控件滑块、抽屉/弹窗非对称进出场、开关回弹、趋势图过渡与持久化 Toast，并禁用全局网页式文字选中。
+          releaseDraft: false
+          prerelease: false
